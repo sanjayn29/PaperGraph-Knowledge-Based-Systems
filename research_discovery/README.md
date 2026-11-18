@@ -202,3 +202,19 @@ research_discovery/
 │   └── history_service.py          # Backward-compatible JSON history persistence
 └── tests/                          # 130 automated tests
 ```
+## 👨‍💻 Author
+
+**Sanjay N**
+🚀 Freelancer  
+
+🐙 Email: sanjayn29.aiml@gmail.com  
+
+🌐 Portfolio: https://sanjayn.me  
+
+💼 LinkedIn: https://linkedin.com/in/sanjayn29
+
+---
+
+## ⭐ Support
+
+If you like this project, consider giving it a **star ⭐ on GitHub**.
