@@ -1,0 +1,17 @@
+{
+  "name": "papergraph",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Runs the PaperGraph FastAPI backend and React frontend together.",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "start": "node scripts/dev.mjs",
+    "postinstall": "npm --prefix frontend install",
+    "build": "npm --prefix frontend run build",
+    "test": "npm --prefix frontend test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,112 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Brand accent: the reference palette's blue ramp */
+  --color-brand-50: #eef5fe;
+  --color-brand-100: #cce3fd;
+  --color-brand-200: #9dc8f7;
+  --color-brand-300: #6aabf1;
+  --color-brand-400: #338ced;
+  --color-brand-500: #257de0;
+  --color-brand-600: #2370cd;
+  --color-brand-700: #1b64be;
+  --color-brand-800: #1757ac;
+  --color-brand-900: #0e3d7e;
+
+  --animate-fade-in: fade-in 160ms ease-out;
+  --animate-slide-up: slide-up 180ms ease-out;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Chart tokens (dataviz reference palette — light and dark steps) */
+:root {
+  --chart-surface: #ffffff;
+  --chart-grid: #e5e7eb;
+  --chart-text: #4b5563;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --series-5: #ee7fac;
+  --series-6: #008a17;
+  --series-7: #6a4ce2;
+  --series-8: #ec4647;
+  --series-other: #9ca3af;
+}
+.dark {
+  --chart-surface: #111827;
+  --chart-grid: #1f2937;
+  --chart-text: #9ca3af;
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --series-6: #0aac23;
+  --series-7: #9887ef;
+  --series-8: #eb6263;
+  --series-other: #6b7280;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+}
+body {
+  @apply bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100;
+}
+
+/* Visible keyboard focus everywhere */
+:focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900;
+  }
+  .input {
+    @apply w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400
+      focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20
+      dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100;
+  }
+  .label {
+    @apply text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400;
+  }
+  .prose-pg {
+    @apply text-sm leading-relaxed text-gray-700 dark:text-gray-300;
+  }
+  .prose-pg h1, .prose-pg h2, .prose-pg h3, .prose-pg h4 {
+    @apply mt-3 mb-1.5 font-semibold text-gray-900 dark:text-gray-100;
+  }
+  .prose-pg h3 { @apply text-base; }
+  .prose-pg p { @apply my-2; }
+  .prose-pg ul { @apply my-2 list-disc pl-5; }
+  .prose-pg ol { @apply my-2 list-decimal pl-5; }
+  .prose-pg li { @apply my-0.5; }
+  .prose-pg strong { @apply font-semibold text-gray-900 dark:text-gray-100; }
+  .prose-pg code { @apply rounded bg-gray-100 px-1 py-0.5 font-mono text-xs dark:bg-gray-800; }
+  .prose-pg a { @apply text-brand-600 underline dark:text-brand-300; }
+  .prose-pg table { @apply my-2 w-full text-left text-xs; }
+  .prose-pg th, .prose-pg td { @apply border-b border-gray-200 px-2 py-1 dark:border-gray-800; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

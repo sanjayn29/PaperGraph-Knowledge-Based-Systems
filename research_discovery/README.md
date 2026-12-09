@@ -3,7 +3,8 @@
 > A synergistic **Temporal Graph Neural Network (SE-TGN) + Large Language Model (LLM)** framework extended with **Research Gap Detection, Evidence Provenance, Human-in-the-Loop Personalization, Cross-Domain Discovery, and an Interactive Research Assistant**.
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://python.org)
-[![Streamlit](https://img.shields.io/badge/UI-Streamlit-FF4B4B.svg)](https://streamlit.io)
+[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688.svg)](https://fastapi.tiangolo.com)
+[![React](https://img.shields.io/badge/UI-React%20%2B%20Tailwind-61DAFB.svg)](https://react.dev)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-EE4C2C.svg)](https://pytorch.org)
 [![NetworkX](https://img.shields.io/badge/Graph-NetworkX-orange.svg)](https://networkx.org)
 [![License: Academic](https://img.shields.io/badge/License-Academic%20B.Tech-lightgrey.svg)]()
@@ -145,17 +146,55 @@ Create `.env` in `research_discovery/`:
 GEMINI_API_KEY=your_gemini_api_key_here
 ```
 
-### 4. Launch the Streamlit application
-```powershell
-streamlit run app.py
+### 4. Launch the backend and the frontend
+One command, from the repository root (installs the frontend packages on first use, starts both servers, and `Ctrl+C` stops both):
+```bash
+npm install
+npm run dev
 ```
-Open [http://localhost:8501](http://localhost:8501) in your browser.
+
+Or in two terminals:
+```bash
+# Terminal 1, in research_discovery/
+uvicorn main:app --reload --port 8000
+
+# Terminal 2, in ../frontend/
+npm install
+npm run dev
+```
+Open [http://localhost:5173](http://localhost:5173) in your browser. API documentation is at [http://localhost:8000/docs](http://localhost:8000/docs).
+
+Optional backend settings (in `.env`, see `.env.example`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PAPERGRAPH_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated origins allowed to call the API |
+| `PAPERGRAPH_MAX_FILE_MB` | `50` | Maximum size of one uploaded PDF |
+| `PAPERGRAPH_UPLOAD_TTL_MINUTES` | `120` | Unused upload sessions are discarded after this time |
+
+### REST API
+
+All endpoints are under `/api`. The frontend uses only these endpoints; the Gemini key stays on the server.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /health`, `GET /config` | Liveness; component status (SE-TGN, GCN, LLM), limits, domain list |
+| `POST /papers/upload` | Upload PDFs (multipart `files`, optional `session_id`); returns detected titles and years |
+| `GET /papers/{session_id}` | Current upload session |
+| `PATCH /papers/{session_id}/metadata` | Correct publication years (`{"years": {"file_id": 2021}}`) |
+| `DELETE /papers/{session_id}/files/{file_id}`, `DELETE /papers/{session_id}` | Remove one paper, or the whole session |
+| `POST /analysis/start` | Start the pipeline for a session (runs in a background worker) |
+| `GET /analysis/jobs/{job_id}` | Progress (step *n*/9), result id or error |
+| `GET /analysis/{id}/{section}` | `results`, `overview`, `insights`, `predictions`, `personalized-ranking`, `research-gaps`, `cross-domain`, `provenance`, `graph`, `temporal`, `evaluation`, `papers`, `concepts`, `technical` |
+| `POST /analysis/{id}/feedback` | Record Useful / High Value / Irrelevant / Save; returns the recomputed personalized ranking |
+| `POST /analysis/{id}/assistant` | Ask the grounded research assistant |
+| `GET /history`, `GET /history/{id}` | Saved analyses (legacy records included) |
 
 ---
 
 ## 🧪 Unit Testing Suite
 
-The repository includes **138 passing tests** covering all base modules and the 5 extensions:
+The repository includes **155 passing tests** covering all base modules, the 5 extensions and the REST API (`tests/test_api.py`). The frontend has its own Vitest suite (`cd frontend && npm test`).
 
 ```bash
 python -m pytest tests/ -v
@@ -171,7 +210,8 @@ tests/test_history_compatibility.py ... [PASS]
 tests/test_temporal_graph.py .......... [PASS]
 tests/test_se_tgn.py .................. [PASS]
 tests/test_evaluator.py ............... [PASS]
-============================= 138 passed =============================
+tests/test_api.py ..................... [PASS]
+============================= 155 passed =============================
 ```
 
 ---
@@ -180,7 +220,8 @@ tests/test_evaluator.py ............... [PASS]
 
 ```
 research_discovery/
-├── app.py                          # Streamlit UI with 10 interactive tabs
+├── main.py                         # FastAPI entry point (uvicorn main:app)
+├── api/                            # REST layer: routes, Pydantic schemas, upload/job state, views
 ├── requirements.txt                # Core and optional dependencies
 ├── services/
 │   ├── pdf_processor.py            # PDF ingestion & metadata extraction
@@ -200,7 +241,13 @@ research_discovery/
 │   ├── evaluator.py                # Formal quantitative benchmarks
 │   ├── analysis_pipeline.py        # End-to-end orchestration pipeline
 │   └── history_service.py          # Backward-compatible JSON history persistence
-└── tests/                          # 130 automated tests
+└── tests/                          # 155 automated tests (incl. tests/test_api.py)
+
+frontend/                           # React + Vite + Tailwind CSS user interface
+├── src/pages/                      # Dashboard, Upload, History and the analysis pages
+├── src/components/                 # Shared UI, charts (Recharts), knowledge graph (react-force-graph)
+├── src/services/api.js             # Axios client for /api
+└── src/test/                       # Vitest + Testing Library tests
 ```
 ## 👨‍💻 Author
 

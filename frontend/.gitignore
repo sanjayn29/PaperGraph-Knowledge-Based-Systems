@@ -1,0 +1,35 @@
+# Node.js / React
+node_modules/
+dist/
+build/
+coverage/
+.vite/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Logs
+*.log
+
+# Local application data
+research_discovery/data/history/
+research_discovery/data/user_feedback.json
+
+# OS files
+.DS_Store
+Thumbs.db

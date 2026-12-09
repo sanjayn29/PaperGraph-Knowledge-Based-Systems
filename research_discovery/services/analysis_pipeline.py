@@ -63,7 +63,7 @@ def run_pipeline(
 
     Parameters
     ----------
-    uploaded_files    : list of Streamlit UploadedFile objects
+    uploaded_files    : list of file-like objects exposing .name and .read()
     progress_callback : optional fn(step, total, message) for UI progress
     top_candidates    : number of top candidates to send to CREF/GIC
     save_history      : whether to persist result to data/history/

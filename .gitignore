@@ -129,8 +129,14 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
-# Streamlit
+# Legacy Streamlit local config (UI removed; kept ignored)
 .streamlit/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
 
 # OS-specific files
 .DS_Store

@@ -88,6 +88,10 @@ def save_analysis(result: dict) -> Optional[str]:
         "llm_available": result.get("llm_available", False),
         "evaluation": result.get("evaluation", {}),
         "warnings": result.get("warnings", []),
+        # Technical diagnostics (per-paper graph contributions, SE-TGN score
+        # distributions). Added for the API so restored analyses keep the
+        # Technical Details view; older records simply lack this key.
+        "diagnostics": result.get("diagnostics", {}),
     }
 
     success = safe_json_dump(history_record, filepath)

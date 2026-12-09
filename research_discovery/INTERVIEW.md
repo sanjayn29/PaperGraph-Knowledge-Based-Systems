@@ -2,7 +2,7 @@
 
 ## Project overview and structure
 
-**PaperGraph** is a Streamlit application that helps researchers explore possible
+**PaperGraph** is a web application (FastAPI backend, React frontend) that helps researchers explore possible
 connections between concepts found in a collection of research-paper PDFs. It
 extracts text and concepts, builds semantic and graph representations of the
 papers, ranks candidate relationships, and presents supporting evidence and
@@ -13,7 +13,8 @@ exploratory and do not prove scientific novelty or experimental validity.
 
 ```text
 research_discovery/
-├── app.py                  # Streamlit interface, analysis flow, and result views
+├── main.py                 # FastAPI entry point
+├── api/                    # REST routes, request validation, upload and job state
 ├── services/               # Analysis components and application services
 │   ├── analysis_pipeline.py # Coordinates the end-to-end analysis
 │   ├── pdf_processor.py    # Extracts PDF text and paper metadata
@@ -40,7 +41,7 @@ research_discovery/
 
 ### End-to-end flow
 
-1. A user uploads research PDFs in the Streamlit interface.
+1. A user uploads research PDFs in the React interface, which sends them to the FastAPI backend.
 2. The pipeline extracts text and metadata, then extracts and normalizes
    candidate concepts.
 3. It computes concept embeddings when the embedding dependency is available.
@@ -76,9 +77,12 @@ hypothesis or guarantees novelty.
 
 ### 2. Can you walk me through the architecture?
 
-**Sample answer:** The application is divided into a Streamlit presentation
-layer and a `services` layer. `app.py` handles uploads and renders analysis
-results, while `analysis_pipeline.py` coordinates PDF processing, concept
+**Sample answer:** The application is divided into a React presentation layer
+(`frontend/`), a thin FastAPI layer (`main.py` and `api/`), and a `services`
+layer. The React app handles uploads and renders analysis results through REST
+endpoints; the API layer validates requests, stores uploads in per-session
+temporary folders, runs the pipeline in a background worker, and serializes
+results. `analysis_pipeline.py` coordinates PDF processing, concept
 extraction, embeddings, graph construction, prediction, enrichment, and
 persistence. Individual services own focused responsibilities such as
 provenance, gap detection, domain analysis, and evaluation. Shared helpers are
@@ -92,7 +96,7 @@ identifies and normalizes concepts from the extracted text. The pipeline then
 computes embeddings if that capability is available, builds a concept
 co-occurrence graph and temporal events, and passes those representations to
 the ranking and analysis services. The resulting recommendations and evidence
-are shown in the Streamlit interface and can be saved in the local history.
+are shown in the React interface and can be saved in the local history.
 
 ### 4. How do you represent the research corpus as a graph?
 

@@ -246,7 +246,7 @@ def gnn_status_label(G: Optional[nx.Graph] = None) -> str:
 
 
 # ─────────────────────────────────────────────────────────────
-# SE-TGN availability (for sidebar status badge in app.py)
+# SE-TGN availability (reported by GET /api/config for the UI status badge)
 # ─────────────────────────────────────────────────────────────
 
 try:

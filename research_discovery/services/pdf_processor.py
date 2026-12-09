@@ -189,11 +189,11 @@ def process_pdfs(
     year_overrides: Optional[dict[str, int]] = None,
 ) -> tuple[list[dict], list[str]]:
     """
-    Process a list of Streamlit UploadedFile objects.
+    Process a list of uploaded file objects (anything exposing .name and .read()).
 
     Parameters
     ----------
-    uploaded_files : list of Streamlit UploadedFile objects
+    uploaded_files : list of file-like objects exposing .name and .read()
     year_overrides : optional {filename → year} mapping for manual year correction
 
     Returns
