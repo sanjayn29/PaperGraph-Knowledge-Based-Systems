@@ -13,12 +13,18 @@ import { KEYS, sessionStore } from '../utils/storage'
 const DEFAULT_LIMITS = { min_papers: 5, max_papers: 10, min_year: 1950, max_year: 2030, max_file_mb: 50 }
 
 const SOURCE_LABEL = {
+  manual: { text: 'entered by you', tone: 'success' },
   citation_header: { text: 'publication header', tone: 'success' },
   arxiv_id: { text: 'arXiv id', tone: 'success' },
-  metadata: { text: 'PDF metadata', tone: 'success' },
-  text_regex: { text: 'text scan', tone: 'brand' },
-  estimated: { text: 'estimated — please verify', tone: 'warning' },
+  text_regex: { text: 'text scan (low confidence) — please verify', tone: 'warning' },
+  pdf_creation_date: { text: 'PDF file date, not publication date — please verify', tone: 'warning' },
+  metadata: { text: 'PDF metadata (low confidence) — please verify', tone: 'warning' }, // older sessions
+  estimated: { text: 'not detected — enter the year', tone: 'warning' },
 }
+
+// Job polling: one stable interval; transient network errors are retried.
+const POLL_MS = 1000
+const MAX_POLL_FAILURES = 10
 
 export default function Upload() {
   const { data: config } = useConfig()
@@ -65,15 +71,23 @@ export default function Upload() {
   const applySession = useCallback((s) => {
     setSession(s)
     sessionStore.set(KEYS.uploadSession, s.session_id)
-    setYears(Object.fromEntries(s.files.map((f) => [f.file_id, String(f.year)])))
+    setYears(Object.fromEntries(s.files.map((f) => [f.file_id, f.year == null ? '' : String(f.year)])))
   }, [])
 
   // ── Poll real pipeline progress while a job is active ──
+  const jobId = job?.job_id
+  const jobActive = Boolean(job) && job.status !== 'completed' && job.status !== 'failed'
+  const [pollFailures, setPollFailures] = useState(0)
   useEffect(() => {
-    if (!job || job.status === 'completed' || job.status === 'failed') return
+    if (!jobId || !jobActive) return
+    let cancelled = false
+    let failures = 0
     const t = setInterval(async () => {
       try {
-        const next = await api.jobStatus(job.job_id)
+        const next = await api.jobStatus(jobId)
+        if (cancelled) return
+        failures = 0
+        setPollFailures(0)
         setJob(next)
         if (next.status === 'completed') {
           sessionStore.remove(KEYS.activeJob)
@@ -87,13 +101,22 @@ export default function Upload() {
           toast.error(`Analysis failed: ${next.error}`)
         }
       } catch (err) {
-        toast.error(errorMessage(err))
-        sessionStore.remove(KEYS.activeJob)
-        setJob(null)
+        if (cancelled) return
+        failures += 1
+        setPollFailures(failures)
+        // 404: the server restarted and forgot the job — stop. Otherwise keep retrying.
+        if (err.response?.status === 404 || failures >= MAX_POLL_FAILURES) {
+          toast.error(errorMessage(err))
+          sessionStore.remove(KEYS.activeJob)
+          setJob(null)
+        }
       }
-    }, 1000)
-    return () => clearInterval(t)
-  }, [job, navigate, toast])
+    }, POLL_MS)
+    return () => {
+      cancelled = true
+      clearInterval(t)
+    }
+  }, [jobId, jobActive, navigate, toast])
 
   const running = job && (job.status === 'queued' || job.status === 'running')
   const fileCount = session?.file_count || 0
@@ -156,7 +179,9 @@ export default function Upload() {
     setRejected([])
   }
 
+  // An empty year is allowed: the pipeline then estimates it and warns.
   const yearError = (v) => {
+    if (v === '' || v == null) return false
     const n = Number(v)
     return !Number.isInteger(n) || n < limits.min_year || n > limits.max_year
   }
@@ -164,7 +189,7 @@ export default function Upload() {
   const commitYear = async (fileId) => {
     const value = years[fileId]
     const current = session.files.find((f) => f.file_id === fileId)
-    if (!current || yearError(value) || Number(value) === current.year) return
+    if (!current || value === '' || yearError(value) || Number(value) === current.year) return
     try {
       applySession(await api.updateYears(session.session_id, { [fileId]: Number(value) }))
     } catch (err) {
@@ -182,7 +207,9 @@ export default function Upload() {
     try {
       // Persist any year edits that have not been committed yet.
       const pending = Object.fromEntries(
-        session.files.filter((f) => Number(years[f.file_id]) !== f.year).map((f) => [f.file_id, Number(years[f.file_id])]),
+        session.files
+          .filter((f) => years[f.file_id] !== '' && Number(years[f.file_id]) !== f.year)
+          .map((f) => [f.file_id, Number(years[f.file_id])]),
       )
       if (Object.keys(pending).length) applySession(await api.updateYears(session.session_id, pending))
       const j = await api.startAnalysis(session.session_id)
@@ -217,6 +244,11 @@ export default function Upload() {
           <Card>
             <CardBody>
               <JobProgress job={job} onRetry={start} />
+              {pollFailures > 0 && jobActive && (
+                <p className="mt-2 text-xs text-amber-600 dark:text-amber-400" role="status">
+                  Connection problem while checking progress — retrying ({pollFailures}/{MAX_POLL_FAILURES})…
+                </p>
+              )}
             </CardBody>
           </Card>
         )}
@@ -298,7 +330,7 @@ export default function Upload() {
             <Card>
               <CardHeader
                 title="Papers & publication years"
-                description="SE-TGN orders concept co-occurrence events by publication year. Verify each detected year and correct any that are wrong before running."
+                description="Temporal analysis orders concept co-occurrences by publication year. Verify each detected year and correct any that are wrong. Leave a year empty if unknown: it will be estimated and flagged."
               />
               <ul className="divide-y divide-gray-100 dark:divide-gray-800">
                 {session.files.map((f) => {
@@ -318,6 +350,9 @@ export default function Upload() {
                               {f.detected_year ? `${src.text}: ${f.detected_year}` : src.text}
                             </Badge>
                             {f.preview?.parse_error && <Badge tone="danger">Unreadable: will be skipped</Badge>}
+                            {f.looks_like_research === false && !f.preview?.parse_error && (
+                              <Badge tone="warning">May not be a research paper</Badge>
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center gap-2">
@@ -332,6 +367,7 @@ export default function Upload() {
                             max={limits.max_year}
                             step={1}
                             value={years[f.file_id] ?? ''}
+                            placeholder="unknown"
                             disabled={running}
                             aria-invalid={invalid}
                             onChange={(e) => setYears((y) => ({ ...y, [f.file_id]: e.target.value }))}

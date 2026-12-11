@@ -100,19 +100,19 @@ class TestExtractYear:
         document.__len__.return_value = 0
 
         with patch("services.pdf_processor.fitz.open", return_value=document):
-            assert peek_pdf_year(b"pdf-bytes") == (2023, "metadata")
+            assert peek_pdf_year(b"%PDF-1.4 bytes") == (2023, "pdf_creation_date")
         document.close.assert_called_once()
 
         document.reset_mock()
         document.metadata = {}
         with patch("services.pdf_processor.fitz.open", return_value=document):
-            assert peek_pdf_year(b"pdf-bytes") == (None, "estimated")
+            assert peek_pdf_year(b"%PDF-1.4 bytes") == (None, "estimated")
         document.close.assert_called_once()
 
         error_document = MagicMock()
         type(error_document).metadata = PropertyMock(side_effect=RuntimeError("boom"))
         with patch("services.pdf_processor.fitz.open", return_value=error_document):
-            assert peek_pdf_year(b"pdf-bytes") == (None, "estimated")
+            assert peek_pdf_year(b"%PDF-1.4 bytes") == (None, "estimated")
         error_document.close.assert_called_once()
 
     def test_peek_pdf_year_prefers_metadata_over_reference_year(self):
@@ -124,7 +124,7 @@ class TestExtractYear:
         )
 
         with patch("services.pdf_processor.fitz.open", return_value=document):
-            assert peek_pdf_year(b"pdf-bytes") == (2023, "metadata")
+            assert peek_pdf_year(b"%PDF-1.4 bytes") == (2023, "pdf_creation_date")
         document.close.assert_called_once()
 
 

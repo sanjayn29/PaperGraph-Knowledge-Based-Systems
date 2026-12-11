@@ -1,33 +1,33 @@
 """
 gnn_model.py
 ────────────
-Optional lightweight GNN encoder component for PaperGraph.
+Experimental GCN link-prediction baseline for PaperGraph (static graph, no time).
 
-Role in the pipeline
---------------------
-Provides an independent GCN baseline scoring signal analogous (in spirit only) to the
-graph encoder inside SE-TGN from the base paper. This is NOT a trained
-temporal GNN — it is a small 2-layer GCN/GAT that runs a single forward
-pass over the concept co-occurrence graph to produce node representations.
-These are used only as an extra signal; the system works without them.
+What it does
+────────────
+A 2-layer GCN encoder (graph-autoencoder style) is trained on the concept
+co-occurrence graph to predict edges: positive examples are observed edges,
+negatives are uniformly sampled non-edges, loss is binary cross-entropy on the
+dot product of node embeddings. Node features are degree, betweenness, term
+frequency and the 384-d concept embedding (projected by the first layer).
 
-Important caveats (displayed in the UI's Technical Details section):
-- No training corpus, no training loop — this is a lightweight structural
-  encoder, not a validated link-prediction model.
-- The separate GCN baseline is inactive when:
-    (a) PyTorch or PyTorch Geometric is not installed
-    (b) The graph has fewer than MIN_NODES_FOR_GNN nodes
-    (c) Any runtime error occurs during the forward pass
-- When inactive, candidate_score falls back to the 2-weight formula:
-      0.57 × graph_score + 0.43 × semantic_similarity
+Validation gate (audit finding HAL-03)
+──────────────────────────────────────
+15 % of edges are held out. The model is trained on the remaining graph with
+early stopping on held-out AUC, and compared with common-neighbour and
+semantic-similarity baselines on the same held-out edges and sampled
+non-edges. Its scores may enter the candidate ranking only if held-out AUC is
+≥ MIN_VALIDATION_AUC and beats every baseline. Untrained (random-weight)
+encoders are never used for scoring.
 
-Installation (optional):
-    pip install torch torch-geometric
+Caveats: it predicts *static* co-occurrence, not future links, on a graph
+built from 5–10 papers. It is labelled experimental in the UI.
 """
 
 from __future__ import annotations
 
 import logging
+import random
 from itertools import combinations
 from typing import Optional
 
@@ -36,229 +36,279 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Minimum graph size for the GNN to be meaningful
 MIN_NODES_FOR_GNN = 4
+MIN_HELD_OUT_EDGES = 5
+HELD_OUT_FRACTION = 0.15
+MAX_EPOCHS = 200
+PATIENCE = 20
+MIN_VALIDATION_AUC = 0.60
+HIDDEN_DIM = 32
 
-# ─────────────────────────────────────────────────────────────
-# Optional PyTorch + PyG imports
-# ─────────────────────────────────────────────────────────────
 try:
-    import torch
-    import torch.nn.functional as F  # noqa: N812
-
-    try:
-        from torch_geometric.data import Data as PyGData
-        from torch_geometric.nn import GCNConv, GATConv
-
-        GNN_AVAILABLE = True
-        logger.info("PyTorch Geometric available — separate GCN baseline ACTIVE.")
-    except ImportError:
-        GNN_AVAILABLE = False
-        logger.info(
-            "torch_geometric not installed — separate GCN baseline INACTIVE. "
-            "Install with: pip install torch-geometric"
-        )
-except ImportError:
-    GNN_AVAILABLE = False
-    logger.info(
-        "PyTorch not installed — separate GCN baseline INACTIVE. "
-        "Install with: pip install torch"
-    )
-
-
-# ─────────────────────────────────────────────────────────────
-# GCN model definition (only defined when PyG is available)
-# ─────────────────────────────────────────────────────────────
-if GNN_AVAILABLE:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F  # noqa: N812
-    from torch_geometric.nn import GCNConv
+
+    try:
+        from torch_geometric.nn import GCNConv
+
+        GNN_AVAILABLE = True
+    except ImportError:  # pragma: no cover - depends on the environment
+        GNN_AVAILABLE = False
+except ImportError:  # pragma: no cover - depends on the environment
+    GNN_AVAILABLE = False
+
+
+if GNN_AVAILABLE:
 
     class _LightweightGCN(nn.Module):  # type: ignore[misc]
-        """
-        A 2-layer Graph Convolutional Network used as a structural encoder.
+        """2-layer GCN encoder with an input skip connection."""
 
-        Input features: node degree + betweenness centrality + frequency
-        (all normalized to [0, 1]).
-        Output: node embeddings of dimension `hidden_dim`.
-        """
-
-        def __init__(self, in_channels: int, hidden_dim: int = 32):
+        def __init__(self, in_channels: int, hidden_dim: int = HIDDEN_DIM):
             super().__init__()
             self.conv1 = GCNConv(in_channels, hidden_dim)
             self.conv2 = GCNConv(hidden_dim, hidden_dim)
-            # Preserve node-specific features on dense graphs where repeated
-            # message passing otherwise makes all node embeddings nearly equal.
             self.input_skip = nn.Linear(in_channels, hidden_dim)
 
         def forward(self, x, edge_index):  # type: ignore[override]
             x = F.relu(self.conv1(x, edge_index) + self.input_skip(x))
             x = F.dropout(x, p=0.3, training=self.training)
-            x = self.conv2(x, edge_index) + x
-            return x
+            return self.conv2(x, edge_index) + x
+
+
+def _node_features(G: nx.Graph, nodes: list[str], concept_embeddings) -> "torch.Tensor":
+    degree = nx.degree_centrality(G)
+    try:
+        betweenness = nx.betweenness_centrality(G, normalized=True)
+    except Exception:
+        betweenness = {n: 0.0 for n in nodes}
+    max_freq = max((G.nodes[n].get("frequency", 1) for n in nodes), default=1) or 1
+    dim = 384
+    rows = []
+    for n in nodes:
+        emb = concept_embeddings.get(n) if concept_embeddings else None
+        emb = np.zeros(dim, dtype=np.float32) if emb is None or len(emb) != dim else emb
+        rows.append(np.concatenate([
+            [degree.get(n, 0.0), betweenness.get(n, 0.0), G.nodes[n].get("frequency", 1) / max_freq],
+            np.asarray(emb, dtype=np.float32),
+        ]))
+    return torch.tensor(np.stack(rows), dtype=torch.float)
+
+
+def _edge_index(edges: list[tuple[int, int]]) -> "torch.Tensor":
+    if not edges:
+        return torch.zeros((2, 0), dtype=torch.long)
+    both = edges + [(j, i) for i, j in edges]
+    return torch.tensor(both, dtype=torch.long).t().contiguous()
+
+
+def _rank_auc(pos: np.ndarray, neg: np.ndarray) -> Optional[float]:
+    from services.se_tgn import _rank_auc as auc
+
+    return auc(pos, neg)
+
+
+def _pair_scores(emb: "torch.Tensor", pairs: list[tuple[int, int]]) -> np.ndarray:
+    if not pairs:
+        return np.zeros(0)
+    a = torch.tensor([p[0] for p in pairs])
+    b = torch.tensor([p[1] for p in pairs])
+    return (emb[a] * emb[b]).sum(dim=1).detach().numpy().astype(float)
+
+
+def _train(x, train_edges, n_nodes, rng, val=None, epochs=MAX_EPOCHS, seed=42):
+    """Train the encoder; returns (model, best_epoch, best_val_auc)."""
+    torch.manual_seed(seed)
+    model = _LightweightGCN(x.shape[1])
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
+    ei = _edge_index(train_edges)
+    edge_set = set(train_edges) | {(j, i) for i, j in train_edges}
+    best_auc, best_epoch, best_state, stale = -1.0, epochs, None, 0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        emb = model(x, ei)
+        negatives = []
+        while len(negatives) < len(train_edges):
+            i, j = rng.randrange(n_nodes), rng.randrange(n_nodes)
+            if i != j and (i, j) not in edge_set:
+                negatives.append((i, j))
+        pos = torch.tensor(train_edges)
+        neg = torch.tensor(negatives)
+        pos_logit = (emb[pos[:, 0]] * emb[pos[:, 1]]).sum(1)
+        neg_logit = (emb[neg[:, 0]] * emb[neg[:, 1]]).sum(1)
+        loss = F.binary_cross_entropy_with_logits(pos_logit, torch.ones_like(pos_logit)) + \
+            F.binary_cross_entropy_with_logits(neg_logit, torch.zeros_like(neg_logit))
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        if val is not None:
+            model.eval()
+            with torch.no_grad():
+                emb = model(x, ei)
+            auc = _rank_auc(_pair_scores(emb, val[0]), _pair_scores(emb, val[1]))
+            if auc is not None and auc > best_auc + 1e-4:
+                best_auc, best_epoch, stale = auc, epoch, 0
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            else:
+                stale += 1
+                if stale >= PATIENCE:
+                    break
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.eval()
+    return model, best_epoch, (best_auc if best_state is not None else None)
+
+
+def validate_and_score_gcn(
+    G: nx.Graph,
+    concept_embeddings: Optional[dict[str, np.ndarray]] = None,
+    seed: int = 42,
+) -> dict:
+    """
+    Train the GCN with a held-out-edge validation gate and score all pairs.
+
+    Returns {"status": {...}, "scores": {pair: score} | None}. ``status["validated"]``
+    is True only when the gate passed; scores are returned for diagnostics either way
+    (only when a model was actually trained).
+    """
+    status: dict = {"available": bool(GNN_AVAILABLE), "validated": False,
+                    "trained": False, "reason": "", "validation": None}
+    if not GNN_AVAILABLE:
+        status["reason"] = "PyTorch Geometric is not installed."
+        return {"status": status, "scores": None}
+
+    nodes = sorted(G.nodes())
+    n = len(nodes)
+    if n < MIN_NODES_FOR_GNN:
+        status["reason"] = f"Graph has {n} nodes (minimum {MIN_NODES_FOR_GNN})."
+        return {"status": status, "scores": None}
+
+    try:
+        rng = random.Random(seed)
+        index = {node: i for i, node in enumerate(nodes)}
+        edges = sorted((min(index[u], index[v]), max(index[u], index[v])) for u, v in G.edges())
+        n_held = int(len(edges) * HELD_OUT_FRACTION)
+        x = _node_features(G, nodes, concept_embeddings or {})
+        epochs = 100
+
+        if n_held < MIN_HELD_OUT_EDGES:
+            status["reason"] = (f"Only {len(edges)} edges; need ≥{MIN_HELD_OUT_EDGES} held-out "
+                                "edges for validation.")
+        else:
+            shuffled = edges[:]
+            rng.shuffle(shuffled)
+            held, train_edges = shuffled[:n_held], shuffled[n_held:]
+            edge_set = set(edges)
+            non_edges = [p for p in combinations(range(n), 2) if p not in edge_set]
+            if len(non_edges) < n_held:
+                status["reason"] = "Graph is too dense to sample held-out non-edges."
+            else:
+                neg = rng.sample(non_edges, n_held)
+                # Features must not leak held-out edges: recompute on the training graph.
+                train_graph = nx.Graph()
+                train_graph.add_nodes_from(G.nodes(data=True))
+                train_graph.add_edges_from((nodes[i], nodes[j]) for i, j in train_edges)
+                x_train = _node_features(train_graph, nodes, concept_embeddings or {})
+                model, best_epoch, auc = _train(x_train, train_edges, n, rng, val=(held, neg), seed=seed)
+                baselines = _baselines(train_graph, nodes, held, neg, concept_embeddings)
+                best_baseline = max((b for b in baselines.values() if b is not None), default=None)
+                status["validation"] = {
+                    "held_out_edges": n_held,
+                    "held_out_non_edges": len(neg),
+                    "gcn_auc": None if auc is None else round(auc, 4),
+                    "baselines": {k: (None if v is None else round(v, 4)) for k, v in baselines.items()},
+                    "best_epoch": best_epoch,
+                    "min_required_auc": MIN_VALIDATION_AUC,
+                }
+                epochs = best_epoch
+                if auc is None or auc < MIN_VALIDATION_AUC:
+                    status["reason"] = f"Held-out AUC {auc} is below {MIN_VALIDATION_AUC}."
+                elif best_baseline is not None and auc <= best_baseline:
+                    status["reason"] = (f"Held-out AUC {auc:.3f} does not beat the best simple "
+                                        f"baseline ({best_baseline:.3f}).")
+                else:
+                    status["validated"] = True
+                    status["reason"] = "Passed held-out edge validation."
+
+        model, _, _ = _train(x, edges, n, rng, val=None, epochs=max(1, epochs), seed=seed)
+        with torch.no_grad():
+            emb = model(x, _edge_index(edges))
+        pairs = list(combinations(range(n), 2))
+        logits = _pair_scores(emb, pairs)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -50, 50)))
+        scores = {(nodes[i], nodes[j]): round(float(s), 4) for (i, j), s in zip(pairs, probs)}
+        status["trained"] = True
+        status["epochs"] = int(max(1, epochs))
+        return {"status": status, "scores": scores}
+    except Exception as exc:
+        logger.warning("GCN training failed: %s", exc, exc_info=True)
+        status["reason"] = f"GCN training failed: {exc}"
+        status["validated"] = False
+        return {"status": status, "scores": None}
+
+
+def _baselines(graph, nodes, held, neg, concept_embeddings) -> dict[str, Optional[float]]:
+    def cn(pair):
+        a, b = nodes[pair[0]], nodes[pair[1]]
+        return float(len(list(nx.common_neighbors(graph, a, b))))
+
+    out: dict[str, Optional[float]] = {
+        "common_neighbours": _rank_auc(np.array([cn(p) for p in held]), np.array([cn(p) for p in neg]))
+    }
+    if concept_embeddings:
+        def cos(pair):
+            ea = concept_embeddings.get(nodes[pair[0]])
+            eb = concept_embeddings.get(nodes[pair[1]])
+            if ea is None or eb is None:
+                return 0.0
+            na, nb = np.linalg.norm(ea), np.linalg.norm(eb)
+            return float(np.dot(ea, eb) / (na * nb)) if na > 1e-8 and nb > 1e-8 else 0.0
+
+        out["semantic_similarity"] = _rank_auc(np.array([cos(p) for p in held]),
+                                               np.array([cos(p) for p in neg]))
+    return out
 
 
 def compute_gnn_scores(
     G: nx.Graph,
     concept_embeddings: Optional[dict[str, np.ndarray]] = None,
 ) -> Optional[dict[tuple[str, str], float]]:
-    """
-    Run the lightweight GCN encoder on the concept graph and return
-    pairwise similarity scores for all node pairs.
+    """Trained GCN link scores for all pairs (no validation gate), or None."""
+    result = validate_and_score_gcn(G, concept_embeddings)
+    return result["scores"]
 
-    Parameters
-    ----------
-    G                  : the concept co-occurrence graph (NetworkX)
-    concept_embeddings : optional pre-computed sentence-transformer embeddings
-                         used to augment node features (may be None)
 
-    Returns
-    -------
-    dict mapping (node_a, node_b) in canonical order → similarity float in [0, 1]
-    Returns None if GNN is inactive or any error occurs.
-    """
+def gnn_status_label(G: Optional[nx.Graph] = None) -> str:
+    """Human-readable label for the GCN baseline status."""
     if not GNN_AVAILABLE:
-        return None
-
-    nodes = list(G.nodes())
-    n = len(nodes)
-
-    if n < MIN_NODES_FOR_GNN:
-        logger.info(
-            "Graph has %d nodes (< %d) — separate GCN baseline INACTIVE for this analysis.",
-            n,
-            MIN_NODES_FOR_GNN,
-        )
-        return None
-
-    try:
-        return _run_gcn(G, nodes, concept_embeddings)
-    except Exception as exc:
-        logger.warning("GNN forward pass failed (%s) — falling back to graph-only scoring.", exc)
-        return None
+        return "GCN baseline unavailable (PyTorch Geometric not installed)"
+    if G is not None and G.number_of_nodes() < MIN_NODES_FOR_GNN:
+        return f"GCN baseline inactive (graph has {G.number_of_nodes()} nodes)"
+    return "GCN baseline available (experimental, validation-gated)"
 
 
-def _run_gcn(
-    G: nx.Graph,
-    nodes: list[str],
-    concept_embeddings: Optional[dict[str, np.ndarray]],
-) -> dict[tuple[str, str], float]:
-    """Internal: build PyG data, run GCN, compute pairwise cosine similarities."""
-    import torch  # local re-import to satisfy type checkers
-
-    n = len(nodes)
-    torch.manual_seed(42)
-    node_index = {node: i for i, node in enumerate(nodes)}
-
-    # ── Node features ──────────────────────────────────────────
-    # Feature vector per node: [degree_norm, betweenness_norm, freq_norm]
-    # + optionally the first 8 dims of the sentence-transformer embedding
-    degree_centrality = nx.degree_centrality(G)
-    try:
-        betweenness = nx.betweenness_centrality(G, normalized=True)
-    except Exception:
-        betweenness = {node: 0.0 for node in nodes}
-
-    max_freq = max((G.nodes[node].get("frequency", 1) for node in nodes), default=1)
-
-    features: list[list[float]] = []
-    for node in nodes:
-        deg_c = degree_centrality.get(node, 0.0)
-        bet_c = betweenness.get(node, 0.0)
-        freq_c = G.nodes[node].get("frequency", 1) / max_freq
-
-        base_feats = [deg_c, bet_c, freq_c]
-
-        # Optionally append embedding dimensions
-        if concept_embeddings and node in concept_embeddings:
-            emb = concept_embeddings[node][:8].tolist()  # first 8 dims
-            base_feats.extend(emb)
-        else:
-            base_feats.extend([0.0] * 8)
-
-        features.append(base_feats)
-
-    x = torch.tensor(features, dtype=torch.float)
-
-    # ── Edge index ────────────────────────────────────────────
-    edge_list: list[list[int]] = []
-    for u, v in G.edges():
-        i, j = node_index[u], node_index[v]
-        edge_list.append([i, j])
-        edge_list.append([j, i])  # undirected → add both directions
-
-    if edge_list:
-        edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
-    else:
-        edge_index = torch.zeros((2, 0), dtype=torch.long)
-
-    # ── Forward pass ─────────────────────────────────────────
-    in_dim = x.shape[1]
-    model = _LightweightGCN(in_channels=in_dim, hidden_dim=32)
-    model.eval()
-    with torch.no_grad():
-        node_embs = model(x, edge_index)  # (n, 32)
-
-    # ── Pairwise cosine similarity ────────────────────────────
-    node_embs_np = node_embs.numpy()
-    # L2-normalize
-    norms = np.linalg.norm(node_embs_np, axis=1, keepdims=True) + 1e-8
-    node_embs_norm = node_embs_np / norms
-
-    scores: dict[tuple[str, str], float] = {}
-    for na, nb in combinations(nodes, 2):
-        i, j = node_index[na], node_index[nb]
-        sim = float(np.dot(node_embs_norm[i], node_embs_norm[j]))
-        # Map from [-1, 1] → [0, 1]
-        sim_norm = (sim + 1.0) / 2.0
-        key = (min(na, nb), max(na, nb))
-        scores[key] = round(sim_norm, 4)
-
-    logger.info("GNN encoder produced scores for %d concept pairs.", len(scores))
-    return scores
-
+# ─────────────────────────────────────────────────────────────
+# Retained helpers (unused in the app; listed in the cleanup recommendation)
+# ─────────────────────────────────────────────────────────────
 
 def summarize_gnn_scores(scores: Optional[dict[tuple[str, str], float]]) -> dict[str, float]:
-    """Return descriptive statistics for the independent GCN pair scores."""
+    """Descriptive statistics for GCN pair scores."""
     if not scores:
         return {key: 0.0 for key in ("min", "max", "mean", "median", "std")}
     values = np.asarray(list(scores.values()), dtype=float)
     return {
-        "min": round(float(np.min(values)), 6),
-        "max": round(float(np.max(values)), 6),
-        "mean": round(float(np.mean(values)), 6),
+        "min": round(float(values.min()), 6),
+        "max": round(float(values.max()), 6),
+        "mean": round(float(values.mean()), 6),
         "median": round(float(np.median(values)), 6),
-        "std": round(float(np.std(values)), 6),
+        "std": round(float(values.std()), 6),
     }
 
 
-def gnn_status_label(G: Optional[nx.Graph] = None) -> str:
-    """
-    Return a human-readable label for the current GNN (GCN baseline) status.
-    Used by the UI to label the analysis mode.
-    """
-    if not GNN_AVAILABLE:
-        return "Lightweight Graph Analysis (separate GCN baseline inactive — PyTorch/PyG not installed)"
-    if G is not None and G.number_of_nodes() < MIN_NODES_FOR_GNN:
-        return f"Lightweight Graph Analysis (separate GCN baseline inactive — graph too small: {G.number_of_nodes()} nodes < {MIN_NODES_FOR_GNN})"
-    return "Lightweight Analysis with Independent GCN Baseline"
-
-
-# ─────────────────────────────────────────────────────────────
-# SE-TGN availability (reported by GET /api/config for the UI status badge)
-# ─────────────────────────────────────────────────────────────
-
-try:
-    from services.se_tgn import SETGN_AVAILABLE, setgn_status_label as _setgn_label
-except ImportError:
-    SETGN_AVAILABLE = False
-
-    def _setgn_label(n_events: int = 0) -> str:
-        return "SE-TGN inactive (se_tgn.py not found)"
-
-
 def se_tgn_status_label(n_events: int = 0) -> str:
-    """Return a human-readable status string for the SE-TGN component."""
-    return _setgn_label(n_events)
+    """Deprecated alias of services.se_tgn.setgn_status_label."""
+    from services.se_tgn import setgn_status_label
 
+    return setgn_status_label(n_events)

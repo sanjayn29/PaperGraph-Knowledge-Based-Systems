@@ -8,7 +8,7 @@ import { renderPage } from './renderWithProviders'
 
 vi.mock('../services/api', async (orig) => {
   const real = await orig()
-  return { ...real, api: { config: vi.fn(), section: vi.fn(), feedback: vi.fn() } }
+  return { ...real, api: { config: vi.fn(), section: vi.fn(), feedback: vi.fn(), removeFeedback: vi.fn() } }
 })
 const { api } = await import('../services/api')
 
@@ -56,6 +56,34 @@ describe('Predictions & feedback', () => {
     expect(within(items[0]).getByText('transformer + robotics')).toBeInTheDocument()
     expect(within(items[0]).getByText('+1')).toBeInTheDocument()
     expect(within(items[0]).getByText(/orig\. 0\.700/)).toBeInTheDocument()
+  })
+
+  it('shows the active rating as pressed and removes it on a second click', async () => {
+    const rated = {
+      ...personalizedAfter,
+      profile: { ...personalizedAfter.profile, feedback_by_pair: { 'transformer + robotics': 'highly_relevant' } },
+    }
+    api.section.mockImplementation((id, section) =>
+      Promise.resolve(section === 'predictions' ? { candidates } : rated),
+    )
+    api.removeFeedback.mockResolvedValue(personalizedNone)
+    const user = userEvent.setup()
+    renderPage(<Predictions />, { outletContext: ctx })
+    const group = await screen.findByRole('group', { name: /Feedback for transformer \+ robotics/ })
+    const button = within(group).getByRole('button', { name: 'High Value' })
+    await waitFor(() => expect(button).toHaveAttribute('aria-pressed', 'true'))
+    await user.click(button)
+    expect(api.removeFeedback).toHaveBeenCalledWith('analysis_test', {
+      candidate_id: 'cand_002', concept_a: 'transformer', concept_b: 'robotics',
+    })
+    expect(api.feedback).not.toHaveBeenCalled()
+    expect(await screen.findByText('Rating removed')).toBeInTheDocument()
+  })
+
+  it('marks learned scores that were not used in the ranking', async () => {
+    renderPage(<Predictions />, { outletContext: ctx })
+    await screen.findByText('graph neural network + protein')
+    expect(screen.getAllByText('SE-TGN (not used)').length).toBeGreaterThan(0)
   })
 
   it('filters candidates by search text (debounced)', async () => {

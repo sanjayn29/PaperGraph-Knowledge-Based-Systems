@@ -234,28 +234,72 @@ class TestRankCandidates:
         sem_sims = [c["semantic_similarity"] for c in candidates]
         assert any(s > 0 for s in sem_sims)
 
-    def test_setgn_formula_uses_temporal_score_and_preserves_gcn_signal(self):
+    def test_unvalidated_learned_scores_do_not_enter_the_ranking(self):
         papers = _make_papers()
         G = build_graph(papers)
-        pairs = [("Bioinformatics", "Large Language Model")]
-        candidates = rank_candidates(
-            G,
-            {},
-            gnn_scores={pairs[0]: 0.9},
-            setgn_scores={pairs[0]: 0.8},
-            exclude_strong_edges=False,
-        )
+        nodes = sorted(G.nodes())
+        varying = {(a, b): (i % 7) / 7 for i, (a, b) in enumerate(
+            (a, b) for idx, a in enumerate(nodes) for b in nodes[idx + 1:])}
+        candidates = rank_candidates(G, {}, gnn_scores=varying, setgn_scores=varying,
+                                     exclude_strong_edges=False)
+        assert candidates
+        for c in candidates:
+            assert c["setgn_active"] is False and c["gnn_active"] is False
+            assert c["candidate_score"] == round(c["graph_score"], 4)
+            assert c["score_type"] == "uncalibrated_ranking_score"
 
-        candidate = next(c for c in candidates if {c["concept_a"], c["concept_b"]} == set(pairs[0]))
-        assert candidate["gnn_active"] is True
-        assert candidate["setgn_active"] is True
-        assert candidate["gnn_score"] == 0.9
-        assert candidate["setgn_score"] == 0.8
-        expected_score = round(
-            0.50 * candidate["setgn_score"]
-            + 0.30 * candidate["graph_score"]
-            + 0.20 * candidate["semantic_similarity"],
-            4,
+    def test_validated_setgn_enters_with_renormalised_weights(self):
+        papers = _make_papers()
+        G = build_graph(papers)
+        nodes = sorted(G.nodes())
+        varying = {(a, b): ((i * 3) % 11) / 11 for i, (a, b) in enumerate(
+            (a, b) for idx, a in enumerate(nodes) for b in nodes[idx + 1:])}
+        candidates = rank_candidates(
+            G, {}, setgn_scores=varying, exclude_strong_edges=False,
+            model_status={"setgn": {"validated": True}},
         )
-        assert candidate["candidate_score"] == expected_score
-        assert "0.50" in candidate["ranking_formula"]
+        c = candidates[0]
+        assert c["setgn_active"] is True
+        # graph 0.40 and setgn 0.30 renormalised → 0.5714 / 0.4286
+        expected = round(0.4 / 0.7 * c["graph_score"] + 0.3 / 0.7 * c["setgn_score"], 4)
+        assert abs(c["candidate_score"] - expected) <= 2e-4
+        assert "setgn" in c["ranking_formula"]
+
+    def test_constant_signals_are_excluded(self):
+        papers = _make_papers()
+        G = build_graph(papers)
+        nodes = sorted(G.nodes())
+        constant = {(a, b): 0.5846 for idx, a in enumerate(nodes) for b in nodes[idx + 1:]}
+        candidates = rank_candidates(G, {}, setgn_scores=constant, exclude_strong_edges=False,
+                                     model_status={"setgn": {"validated": True}})
+        assert all(c["setgn_active"] is False for c in candidates)
+
+    def test_trivial_pairs_are_never_recommended(self):
+        import networkx as nx
+        from services.graph_analyzer import trivial_pair_reason
+
+        assert trivial_pair_reason("Large Language Model", "Large Language Model-Enhanced Reasoning")
+        assert trivial_pair_reason("End-User", "End-Users")
+        assert trivial_pair_reason("Knowledge Graph", "Knowledge Graphs")
+        assert trivial_pair_reason("Graph Neural Network", "Drug Discovery") is None
+        G = nx.Graph()
+        G.add_edge("End-User", "Drug Discovery", weight=1)
+        G.add_edge("End-Users", "Protein Folding", weight=1)
+        G.add_edge("Drug Discovery", "Protein Folding", weight=1)
+        pairs = {frozenset((c["concept_a"], c["concept_b"])) for c in rank_candidates(G, {})}
+        assert frozenset(("End-User", "End-Users")) not in pairs
+
+
+def test_morphological_variants_are_trivial_pairs():
+    from services.graph_analyzer import trivial_pair_reason
+    assert trivial_pair_reason("Agent", "Agentic")
+    assert trivial_pair_reason("Agentic", "Agent Runtime")
+    assert trivial_pair_reason("GPT", "InstructGPT")
+    assert trivial_pair_reason("Engine", "Engineering")
+    assert trivial_pair_reason("SelfCheckGPT", "SelfCheckNLI")
+    assert trivial_pair_reason("Decision-Making", "Problem-Solving") is None
+    assert trivial_pair_reason("Inference", "Reasoning") is None
+    # genuinely different concepts are kept
+    assert trivial_pair_reason("Graph", "Network") is None
+    assert trivial_pair_reason("Transformer", "Protein") is None
+    assert trivial_pair_reason("RAG", "Storage") is None

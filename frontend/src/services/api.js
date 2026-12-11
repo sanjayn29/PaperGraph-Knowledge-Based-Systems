@@ -11,11 +11,16 @@ export const http = axios.create({
   timeout: 120_000,
 })
 
+// Optional bearer token (only needed when the backend sets PAPERGRAPH_API_TOKEN).
+const API_TOKEN = import.meta.env.VITE_API_TOKEN
+if (API_TOKEN) http.defaults.headers.common.Authorization = `Bearer ${API_TOKEN}`
+
 /** Turn any Axios/FastAPI error into a readable message. */
 export function errorMessage(error) {
   if (!error) return 'Unknown error'
   if (error.response) {
     const detail = error.response.data?.detail
+    if (error.response.status === 429) return typeof detail === 'string' ? detail : 'Too many requests. Please wait a moment.'
     if (typeof detail === 'string') return detail
     if (Array.isArray(detail)) return detail.map((d) => d.msg || String(d)).join('; ')
     return `Request failed (${error.response.status})`
@@ -57,9 +62,12 @@ export const api = {
   section: (analysisId, section, params) =>
     data(http.get(`/analysis/${enc(analysisId)}/${section}`, { params })),
   feedback: (analysisId, body) => data(http.post(`/analysis/${enc(analysisId)}/feedback`, body)),
+  removeFeedback: (analysisId, body) =>
+    data(http.post(`/analysis/${enc(analysisId)}/feedback/remove`, body)),
   assistant: (analysisId, query, history) =>
     data(http.post(`/analysis/${enc(analysisId)}/assistant`, { query, history }, { timeout: 300_000 })),
 
   // History
   history: () => data(http.get('/history')),
+  deleteHistory: (analysisId) => http.delete(`/history/${enc(analysisId)}`),
 }

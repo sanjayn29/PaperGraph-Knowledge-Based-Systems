@@ -26,14 +26,80 @@ function KeyValues({ obj }) {
   )
 }
 
+const STATUS_TEXT = { completed: 'Completed', not_validated: 'Trained — not used (failed validation)', skipped: 'Skipped', failed: 'Failed' }
+
+function SignalTable({ scoring }) {
+  const signals = Object.entries(scoring?.signals || {})
+  if (!signals.length) return null
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[520px] text-left text-xs">
+        <thead className="text-gray-500 dark:text-gray-400">
+          <tr className="border-b border-gray-200 dark:border-gray-800">
+            {['Signal', 'Kind', 'Base weight', 'Weight used', 'Status'].map((h) => (
+              <th key={h} className="px-3 py-1.5 font-medium">{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {signals.map(([name, sig]) => (
+            <tr key={name} className="border-b border-gray-100 dark:border-gray-800/60">
+              <td className="px-3 py-1.5 font-medium text-gray-900 dark:text-gray-100">{sig.label || name}</td>
+              <td className="px-3 py-1.5">{sig.kind}</td>
+              <td className="px-3 py-1.5 tabular-nums">{Number(sig.base_weight).toFixed(2)}</td>
+              <td className="px-3 py-1.5 tabular-nums">{sig.active ? Number(sig.weight).toFixed(2) : '—'}</td>
+              <td className="px-3 py-1.5 text-gray-600 dark:text-gray-300">{sig.active ? 'Included' : `Excluded: ${sig.reason}`}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function ModelStatus({ name, m }) {
+  const v = m.validation || {}
+  const auc = v.se_tgn_auc ?? v.gcn_auc
+  const baselines = Object.entries(v.baselines || {}).map(([k, b]) => [k, typeof b === 'object' && b !== null ? b.auc : b])
+  return (
+    <div className="rounded-lg border border-gray-200 p-3 text-xs dark:border-gray-800">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-gray-900 dark:text-gray-100">{name}</span>
+        <span className={m.validated ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>
+          {m.validated ? 'Validated — used in ranking' : m.trained ? 'Not validated — excluded' : 'Not trained'}
+        </span>
+      </div>
+      <p className="mt-1 text-gray-600 dark:text-gray-300">{m.reason}</p>
+      {auc != null && (
+        <p className="mt-1 text-gray-600 dark:text-gray-300">
+          Validation AUC {Number(auc).toFixed(3)} (required ≥ {v.min_required_auc})
+          {baselines.length > 0 &&
+            ` · baselines: ${baselines.map(([k, b]) => `${humanize(k)} ${b == null ? 'n/a' : Number(b).toFixed(3)}`).join(', ')}`}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function Body({ d }) {
   const contributions = d.paper_graph_contributions || []
+  const models = Object.entries(d.model_status || {})
+  const stages = Object.entries(d.stage_status || {})
+  const excluded = d.excluded_pairs || {}
   return (
     <div className="space-y-6">
       <Card>
-        <CardHeader title="Candidate score formula (active for this analysis)" />
+        <CardHeader title="Candidate score formula (stored with this analysis)" />
         <CardBody className="space-y-4">
           <Code>{d.candidate_formula}</Code>
+          {d.scoring?.note && <p className="text-xs text-gray-600 dark:text-gray-300">{d.scoring.note}</p>}
+          <SignalTable scoring={d.scoring} />
+          {(excluded.trivial > 0 || excluded.strong_edge > 0) && (
+            <p className="text-xs text-gray-600 dark:text-gray-300">
+              Excluded before ranking: {excluded.trivial ?? 0} near-duplicate pairs (e.g. singular/plural or sub-phrase) and{' '}
+              {excluded.strong_edge ?? 0} pairs that already co-occur strongly.
+            </p>
+          )}
           <div className="text-sm text-gray-700 dark:text-gray-300">
             <p className="mb-2 font-medium text-gray-900 dark:text-gray-100">Graph score components</p>
             <ul className="list-disc space-y-1 pl-5">
@@ -50,16 +116,31 @@ function Body({ d }) {
 
       <Card>
         <CardHeader title="Component status" />
-        <CardBody>
+        <CardBody className="space-y-3">
           <KeyValues
             obj={{
               analysis_mode: d.analysis_mode,
-              llm_evaluation: d.llm_available ? 'Active' : 'Inactive',
-              se_tgn: d.setgn_active ? 'Active' : 'Inactive',
-              separate_gcn_baseline: d.gcn_active ? 'Active' : 'Inactive',
+              llm_evaluation: d.llm_used ? 'Used' : d.llm_available ? 'Configured — output not used' : 'Inactive',
+              se_tgn_in_ranking: d.setgn_active ? 'Yes' : 'No',
+              gcn_in_ranking: d.gcn_active ? 'Yes' : 'No',
+              schema_version: d.schema_version,
               analysis_id: d.analysis_id,
             }}
           />
+          {models.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {models.map(([name, m]) => (
+                <ModelStatus key={name} name={name === 'setgn' ? 'SE-TGN' : name === 'gcn' ? 'GCN' : name} m={m} />
+              ))}
+            </div>
+          )}
+          {stages.length > 0 && (
+            <KeyValues
+              obj={Object.fromEntries(
+                stages.map(([k, s]) => [k, `${STATUS_TEXT[s.status] || s.status}${s.detail ? ` — ${s.detail}` : ''}`]),
+              )}
+            />
+          )}
         </CardBody>
       </Card>
 
@@ -103,7 +184,7 @@ function Body({ d }) {
       {(d.discovery_se_tgn || Object.keys(d.evaluation_diagnostics || {}).length > 0) && (
         <Collapsible title={<span className="text-sm font-medium">Model and temporal diagnostics</span>}>
           <p className="mb-3 text-xs text-gray-500 dark:text-gray-400">
-            Formal diagnostics use the chronological training prefix for model state. Discovery-mode candidate scores use the complete uploaded corpus.
+            Evaluation diagnostics use only papers before the test period. Discovery-mode scores use the complete uploaded corpus.
           </p>
           {d.discovery_se_tgn && (
             <>
@@ -136,7 +217,7 @@ function Body({ d }) {
             </thead>
             <tbody>
               {[
-                ['Temporal GNN (SE-TGN) trained on thousands of papers', 'SE-TGN trained on the 5–10 uploaded PDFs (when PyTorch is available)'],
+                ['Temporal GNN (SE-TGN) trained on thousands of papers', 'SE-TGN trained on the 5–10 uploaded PDFs; used for ranking only if it passes chronological validation'],
                 ['Multi-year event streams', 'Events from the uploaded papers’ publication years'],
                 ['Evaluated with AUC/AP/P@K/Recall@K/Hits@K/NDCG@K on large data', 'Same metrics on a tiny held-out split — no publication-grade validation'],
                 ['Top-N from a large corpus', `Top-3 from a small local graph`],

@@ -4,8 +4,10 @@ import { Link } from 'react-router-dom'
 import { Async, Card, EmptyState, PageHeader, Pagination, SearchInput, Skeleton, StatTile } from '../components/common'
 import { HistoryList } from '../components/research/HistoryList'
 import { useDebounce } from '../hooks/useDebounce'
-import { useResource } from '../hooks/useResource'
-import { api } from '../services/api'
+import { useToast } from '../context/ToastContext'
+import { invalidate, useResource } from '../hooks/useResource'
+import { api, errorMessage } from '../services/api'
+import { KEYS, storage } from '../utils/storage'
 
 const PAGE = 10
 
@@ -29,6 +31,25 @@ export default function History() {
 }
 
 function HistoryBody({ data, q, query, setQuery, page, setPage }) {
+  const toast = useToast()
+  const [deleting, setDeleting] = useState(null)
+  // Deleting is always an explicit, confirmed user action (the file cannot be recovered).
+  const remove = async (a) => {
+    const label = a.top_connection || a.analysis_id
+    if (!window.confirm(`Delete the saved analysis "${label}"? This permanently removes its history file.`)) return
+    setDeleting(a.analysis_id)
+    try {
+      await api.deleteHistory(a.analysis_id)
+      if (storage.get(KEYS.lastAnalysis, null) === a.analysis_id) storage.remove(KEYS.lastAnalysis)
+      invalidate(`analysis:${a.analysis_id}:`)
+      invalidate('history')
+      toast.success('Analysis deleted')
+    } catch (err) {
+      toast.error(errorMessage(err))
+    } finally {
+      setDeleting(null)
+    }
+  }
   const filtered = useMemo(
     () =>
       data.analyses.filter(
@@ -64,7 +85,7 @@ function HistoryBody({ data, q, query, setQuery, page, setPage }) {
             <SearchInput value={query} onChange={setQuery} placeholder="Search by connection, ID or mode…" label="Search history" className="max-w-md" />
           </div>
           {filtered.length ? (
-            <HistoryList analyses={filtered.slice((page - 1) * PAGE, page * PAGE)} />
+            <HistoryList analyses={filtered.slice((page - 1) * PAGE, page * PAGE)} onDelete={remove} deleting={deleting} />
           ) : (
             <p className="p-6 text-sm text-gray-500">No analyses match “{query}”.</p>
           )}

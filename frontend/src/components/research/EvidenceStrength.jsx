@@ -1,11 +1,11 @@
 import { Badge } from '../common'
 
 const TONE = { HIGH: 'success', MEDIUM: 'warning', EXPLORATORY: 'neutral' }
+// Matches services/provenance.py: based on corpus evidence only, never on model scores.
 export const STRENGTH_HELP = {
-  HIGH: 'Strong corpus support (direct co-occurrence and contextual papers).',
-  MEDIUM:
-    'At least two supporting papers, including direct co-occurrence or single-concept contextual evidence, or cosine similarity ≥ 0.65.',
-  EXPLORATORY: 'Limited corpus support — treat as an exploratory direction.',
+  HIGH: 'Both concepts co-occur in at least two uploaded papers.',
+  MEDIUM: 'Both concepts co-occur in one uploaded paper, or they share neighbouring concepts in the graph.',
+  EXPLORATORY: 'No direct corpus support for the pair — treat as an exploratory direction.',
 }
 
 export function EvidenceStrength({ strength = 'EXPLORATORY' }) {

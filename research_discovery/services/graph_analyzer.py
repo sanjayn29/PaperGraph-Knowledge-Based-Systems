@@ -3,59 +3,104 @@ graph_analyzer.py
 ─────────────────
 Generates and scores candidate concept-pair connections from the knowledge graph.
 
-Role in the pipeline
---------------------
-Provides graph-structural features (centrality, betweenness, novelty) that act as
-supporting signals alongside SE-TGN's temporal link-prediction score.
+Scoring
+───────
+The candidate score formula is defined in ``services.scoring`` (single source
+of truth). Signals: graph score (heuristic), semantic similarity (heuristic),
+SE-TGN and GCN scores (learned, used only after passing validation). Weights
+are renormalised over the signals that are actually usable for this analysis.
+The result is an uncalibrated ranking score, not a probability.
 
-Candidate score formula (3-tier priority):
-─────────────────────────────────────────
-1. SE-TGN ACTIVE (temporal model available):
-       candidate_score = 0.50 × setgn_score
-                       + 0.30 × graph_score
-                       + 0.20 × semantic_similarity
+graph_score = 0.45 × mean degree centrality + 0.30 × max betweenness
+            + 0.25 × (1 − edge weight / max edge weight)
+i.e. high for structurally important concepts that are weakly or not yet
+directly connected.
 
-2. GCN ACTIVE, SE-TGN inactive (GCN baseline):
-       candidate_score = 0.40 × graph_score
-                       + 0.30 × semantic_similarity
-                       + 0.30 × gnn_score
-
-3. GRAPH ONLY (pure fallback — no PyTorch):
-       candidate_score = 0.57 × graph_score
-                       + 0.43 × semantic_similarity
-─────────────────────────────────────────────────────────────────────────────
-
-graph_score is derived from:
-  - Degree centrality of both nodes (high-degree concepts = structurally important)
-  - Betweenness centrality (bridge concepts = potential cross-domain connectors)
-  - Inverse edge weight (pairs NOT strongly connected = potentially underexplored)
-  - Concept frequency
+Trivial pairs
+─────────────
+Pairs whose concepts are lexical variants of each other (same singular tokens,
+one contained in the other, string similarity ≥ 0.85) or near-synonyms
+(embedding cosine ≥ 0.90) are excluded: "Large Language Model + With Large
+Language Model" and "End-User + End-Users" are not research relationships.
 """
 
 from __future__ import annotations
 
 import logging
-import math
+from difflib import SequenceMatcher
 from itertools import combinations
 from typing import Optional
 
 import networkx as nx
 import numpy as np
 
+from services.scoring import combine, resolve_active_signals
+from utils.text_utils import concept_tokens
+
 logger = logging.getLogger(__name__)
 
-# Scoring weight constants
-# ── SE-TGN active (primary temporal signal) ──────────────────
-_W_SETGN_SETGN = 0.50
-_W_SETGN_GRAPH = 0.30
-_W_SETGN_SEM   = 0.20
-# ── GCN active (optional baseline, no temporal) ───────────────
-_W_GCN_GRAPH = 0.40
-_W_GCN_SEM   = 0.30
-_W_GCN_GNN   = 0.30
-# ── Graph only (pure fallback) ────────────────────────────────
-_W_GRAPH_ONLY_GRAPH = 0.57
-_W_GRAPH_ONLY_SEM   = 0.43
+NEAR_DUPLICATE_STRING_RATIO = 0.85
+NEAR_DUPLICATE_COSINE = 0.90
+
+
+def _same_stem(short: str, long: str) -> bool:
+    """'agent'/'agentic', 'model'/'modeling' (prefix) or 'gpt'/'instructgpt' (suffix)."""
+    if short == long:
+        return True
+    if len(short) >= 4 and long.startswith(short) and len(long) - len(short) <= 5:
+        return True
+    return len(short) >= 3 and long.endswith(short) and len(long) - len(short) >= 3
+
+
+def _shared_stem_single_terms(tokens_a: list[str], tokens_b: list[str]) -> bool:
+    """Two single terms that share a long prefix ('selfcheckgpt'/'selfchecknli',
+    'selfcheck' variants)."""
+    if len(tokens_a) != 1 or len(tokens_b) != 1:
+        return False
+    a, b = tokens_a[0], tokens_b[0]
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n >= 6 and n >= 0.6 * min(len(a), len(b))
+
+
+def _morphological_variant(tokens_a: list[str], tokens_b: list[str]) -> bool:
+    """Every token of the shorter concept shares a stem with a token of the other."""
+    small, large = (tokens_a, tokens_b) if len(tokens_a) <= len(tokens_b) else (tokens_b, tokens_a)
+    return all(
+        any(_same_stem(*sorted((t, u), key=len)) for u in large)
+        for t in small
+    )
+
+
+def trivial_pair_reason(
+    concept_a: str,
+    concept_b: str,
+    concept_embeddings: Optional[dict[str, np.ndarray]] = None,
+) -> Optional[str]:
+    """Return why a pair is a trivial (non-)relationship, or None if it is not."""
+    tokens_a = concept_tokens(concept_a)
+    tokens_b = concept_tokens(concept_b)
+    set_a, set_b = set(tokens_a), set(tokens_b)
+    if not set_a or not set_b:
+        return "empty concept"
+    if tokens_a == tokens_b:
+        return "same concept after normalisation"
+    if set_a <= set_b or set_b <= set_a:
+        return "one concept is contained in the other"
+    if _morphological_variant(tokens_a, tokens_b) or _shared_stem_single_terms(tokens_a, tokens_b):
+        return "morphological variant (e.g. agent / agentic, GPT / InstructGPT)"
+    if SequenceMatcher(None, " ".join(tokens_a), " ".join(tokens_b)).ratio() >= NEAR_DUPLICATE_STRING_RATIO:
+        return "near-identical spelling"
+    if concept_embeddings:
+        ea, eb = concept_embeddings.get(concept_a), concept_embeddings.get(concept_b)
+        if ea is not None and eb is not None:
+            na, nb = np.linalg.norm(ea), np.linalg.norm(eb)
+            if na > 1e-8 and nb > 1e-8 and float(np.dot(ea, eb) / (na * nb)) >= NEAR_DUPLICATE_COSINE:
+                return "near-synonyms (embedding cosine ≥ 0.90)"
+    return None
 
 
 def compute_centralities(G: nx.Graph) -> dict[str, dict[str, float]]:
@@ -121,6 +166,97 @@ def _graph_score_for_pair(
     return float(np.clip(score, 0.0, 1.0))
 
 
+def _cosine(emb_a, emb_b) -> float:
+    if emb_a is None or emb_b is None:
+        return 0.0
+    na, nb = np.linalg.norm(emb_a), np.linalg.norm(emb_b)
+    return float(np.dot(emb_a, emb_b) / (na * nb)) if na > 0 and nb > 0 else 0.0
+
+
+def rank_candidates_with_scoring(
+    G: nx.Graph,
+    concept_embeddings: dict[str, np.ndarray],
+    gnn_scores: Optional[dict[tuple[str, str], float]] = None,
+    setgn_scores: Optional[dict[tuple[str, str], float]] = None,
+    prediction_time: Optional[int] = None,
+    top_k: int = 20,
+    exclude_strong_edges: bool = True,
+    strong_edge_threshold: int = 3,
+    model_status: Optional[dict[str, dict]] = None,
+) -> tuple[list[dict], dict, dict]:
+    """
+    Score all non-trivial concept pairs and return (top_k candidates, scoring
+    configuration, exclusion counts).
+
+    ``model_status`` holds {"setgn": {"validated": bool, "reason": str}, "gcn": {...}};
+    learned scores only enter the ranking when validated.
+    """
+    nodes = sorted(G.nodes())
+    excluded = {"strong_edge": 0, "trivial": 0, "trivial_examples": []}
+    if len(nodes) < 2:
+        logger.warning("Graph has fewer than 2 nodes — no candidates can be generated.")
+        return [], resolve_active_signals({}, model_status), excluded
+
+    centralities = compute_centralities(G)
+    edge_weights = [G[u][v].get("weight", 1) for u, v in G.edges()]
+    max_edge_weight = max(edge_weights) if edge_weights else 1.0
+
+    rows: list[dict] = []
+    for node_a, node_b in combinations(nodes, 2):
+        if exclude_strong_edges and G.has_edge(node_a, node_b) \
+                and G[node_a][node_b].get("weight", 0) >= strong_edge_threshold:
+            excluded["strong_edge"] += 1
+            continue
+        reason = trivial_pair_reason(node_a, node_b, concept_embeddings)
+        if reason:
+            excluded["trivial"] += 1
+            if len(excluded["trivial_examples"]) < 10:
+                excluded["trivial_examples"].append({"pair": f"{node_a} + {node_b}", "reason": reason})
+            continue
+        key = (node_a, node_b)
+        rows.append({
+            "concept_a": node_a,
+            "concept_b": node_b,
+            "graph": _graph_score_for_pair(node_a, node_b, G, centralities, max_edge_weight),
+            "semantic": (_cosine(concept_embeddings.get(node_a), concept_embeddings.get(node_b))
+                         if concept_embeddings else None),
+            "setgn": setgn_scores.get(key) if setgn_scores else None,
+            "gcn": gnn_scores.get(key) if gnn_scores else None,
+        })
+
+    signal_values = {
+        name: ([r[name] for r in rows] if any(r[name] is not None for r in rows) else None)
+        for name in ("graph", "semantic", "setgn", "gcn")
+    }
+    scoring = resolve_active_signals(signal_values, model_status)
+    active = scoring["weights"]
+    setgn_used = "setgn" in active
+    gcn_used = "gcn" in active
+
+    candidates: list[dict] = []
+    for r in rows:
+        score = combine({k: r[k] for k in ("graph", "semantic", "setgn", "gcn")}, scoring)
+        candidates.append({
+            "connection": f"{r['concept_a']} + {r['concept_b']}",
+            "concept_a": r["concept_a"],
+            "concept_b": r["concept_b"],
+            "graph_score": round(r["graph"], 4),
+            "semantic_similarity": None if r["semantic"] is None else round(r["semantic"], 4),
+            "setgn_score": None if r["setgn"] is None else round(float(r["setgn"]), 4),
+            "gnn_score": None if r["gcn"] is None else round(float(r["gcn"]), 4),
+            "candidate_score": round(score, 4),
+            "score_type": scoring["score_type"],
+            "ranking_formula": scoring["formula"],
+            "setgn_active": setgn_used,
+            "gnn_active": gcn_used,
+            "signals_used": sorted(active),
+            "prediction_time": prediction_time if setgn_used else None,
+        })
+
+    candidates.sort(key=lambda c: (-c["candidate_score"], c["connection"]))
+    return candidates[:top_k], scoring, excluded
+
+
 def rank_candidates(
     G: nx.Graph,
     concept_embeddings: dict[str, np.ndarray],
@@ -130,127 +266,14 @@ def rank_candidates(
     top_k: int = 20,
     exclude_strong_edges: bool = True,
     strong_edge_threshold: int = 3,
+    model_status: Optional[dict[str, dict]] = None,
 ) -> list[dict]:
-    """
-    Generate and score all candidate concept pairs, returning the top-k.
-
-    Score priority (descending):
-    1. SE-TGN active  → 0.50 × setgn_score + 0.30 × graph_score + 0.20 × semantic
-    2. GCN active     → 0.40 × graph_score + 0.30 × semantic + 0.30 × gnn_score
-    3. Graph only     → 0.57 × graph_score + 0.43 × semantic
-
-    Parameters
-    ----------
-    G                    : the concept co-occurrence graph
-    concept_embeddings   : dict from embed_concepts() (may be empty if unavailable)
-    gnn_scores           : optional dict (node_a, node_b) → float from gnn_model (GCN)
-    setgn_scores         : optional dict (node_a, node_b) → float from se_tgn (SE-TGN)
-    prediction_time      : the future year being predicted (displayed in UI)
-    top_k                : number of top candidates to return
-    exclude_strong_edges : if True, skip pairs with very strong co-occurrence
-    strong_edge_threshold: minimum edge weight to exclude as "already known"
-
-    Returns
-    -------
-    List of candidate dicts sorted by candidate_score descending.
-    """
-    nodes = list(G.nodes())
-    if len(nodes) < 2:
-        logger.warning("Graph has fewer than 2 nodes — no candidates can be generated.")
-        return []
-
-    setgn_active = setgn_scores is not None and len(setgn_scores) > 0
-    gnn_active = gnn_scores is not None and len(gnn_scores) > 0
-    centralities = compute_centralities(G)
-
-    # Max edge weight for normalization
-    edge_weights = [G[u][v].get("weight", 1) for u, v in G.edges()]
-    max_edge_weight = max(edge_weights) if edge_weights else 1.0
-
-    candidates: list[dict] = []
-
-    for node_a, node_b in combinations(nodes, 2):
-        # Optionally skip pairs with very strong direct co-occurrence
-        if exclude_strong_edges and G.has_edge(node_a, node_b):
-            if G[node_a][node_b].get("weight", 0) >= strong_edge_threshold:
-                continue
-
-        graph_score = _graph_score_for_pair(
-            node_a, node_b, G, centralities, max_edge_weight
-        )
-
-        # Semantic similarity from embeddings (0 if embeddings unavailable)
-        if concept_embeddings:
-            emb_a = concept_embeddings.get(node_a)
-            emb_b = concept_embeddings.get(node_b)
-            if emb_a is not None and emb_b is not None:
-                norm_a = np.linalg.norm(emb_a)
-                norm_b = np.linalg.norm(emb_b)
-                if norm_a > 0 and norm_b > 0:
-                    semantic_sim = float(np.dot(emb_a, emb_b) / (norm_a * norm_b))
-                else:
-                    semantic_sim = 0.0
-            else:
-                semantic_sim = 0.0
-        else:
-            semantic_sim = 0.0
-
-        canonical_key = (min(node_a, node_b), max(node_a, node_b))
-
-        # GCN baseline score
-        gnn_score = (gnn_scores or {}).get(canonical_key, 0.0)
-
-        # SE-TGN score (primary when available)
-        setgn_score = (setgn_scores or {}).get(canonical_key, 0.0)
-
-        # Combined candidate score — priority: SE-TGN > GCN > graph-only
-        if setgn_active:
-            candidate_score = (
-                _W_SETGN_SETGN * setgn_score
-                + _W_SETGN_GRAPH * graph_score
-                + _W_SETGN_SEM   * semantic_sim
-            )
-            ranking_formula = (
-                "0.50 × SE-TGN score + 0.30 × graph score + "
-                "0.20 × semantic similarity"
-            )
-        elif gnn_active:
-            candidate_score = (
-                _W_GCN_GRAPH * graph_score
-                + _W_GCN_SEM   * semantic_sim
-                + _W_GCN_GNN   * gnn_score
-            )
-            ranking_formula = (
-                "0.40 × graph score + 0.30 × semantic similarity + "
-                "0.30 × independent GCN score"
-            )
-        else:
-            candidate_score = (
-                _W_GRAPH_ONLY_GRAPH * graph_score
-                + _W_GRAPH_ONLY_SEM * semantic_sim
-            )
-            ranking_formula = "0.57 × graph score + 0.43 × semantic similarity"
-
-        candidates.append(
-            {
-                "connection": f"{node_a} + {node_b}",
-                "concept_a": node_a,
-                "concept_b": node_b,
-                "graph_score": round(graph_score, 4),
-                "semantic_similarity": round(semantic_sim, 4),
-                "gnn_score": round(gnn_score, 4) if gnn_active else None,
-                "gnn_score_scope": "complete discovery graph" if gnn_active else None,
-                "setgn_score": round(setgn_score, 4) if setgn_active else None,
-                "candidate_score": round(float(np.clip(candidate_score, 0.0, 1.0)), 4),
-                "ranking_formula": ranking_formula,
-                "gnn_active": gnn_active,
-                "setgn_active": setgn_active,
-                "prediction_time": prediction_time,
-            }
-        )
-
-    candidates.sort(key=lambda x: x["candidate_score"], reverse=True)
-    return candidates[:top_k]
+    """Top-k candidates only (see rank_candidates_with_scoring)."""
+    candidates, _, _ = rank_candidates_with_scoring(
+        G, concept_embeddings, gnn_scores, setgn_scores, prediction_time,
+        top_k, exclude_strong_edges, strong_edge_threshold, model_status,
+    )
+    return candidates
 
 
 def get_candidate_context(
@@ -301,7 +324,11 @@ def get_candidate_context(
         f"{', '.join(papers_b[:3])}{'...' if len(papers_b) > 3 else ''}.\n"
         f"Shared papers: {', '.join(shared_papers) if shared_papers else 'None'}.\n"
         f"{edge_info}\n"
-        f"Graph score: {candidate['graph_score']:.3f}. "
-        f"Semantic similarity: {candidate['semantic_similarity']:.3f}."
+        f"Graph score (heuristic): {candidate['graph_score']:.3f}. "
+        f"Semantic similarity: {_fmt(candidate.get('semantic_similarity'))}."
     )
     return context
+
+
+def _fmt(value) -> str:
+    return "unavailable" if value is None else f"{float(value):.3f}"

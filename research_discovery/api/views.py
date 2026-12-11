@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from collections import OrderedDict
 from itertools import combinations
 from typing import Any, Optional
 
@@ -136,6 +138,29 @@ def _gcn_active(record: dict) -> bool:
     return any(c.get("gnn_active") for c in record.get("candidates", []) or [])
 
 
+def scoring_for(record: dict) -> dict:
+    """The scoring configuration stored with the analysis (legacy records: derived)."""
+    from services.scoring import legacy_scoring_from_record
+
+    scoring = record.get("scoring")
+    return scoring if scoring else legacy_scoring_from_record(record)
+
+
+def _model_summary(record: dict) -> dict:
+    """Short per-model status (validated / reason) for the UI."""
+    out = {}
+    for name, status in (record.get("model_status") or {}).items():
+        status = status or {}
+        out[name] = {
+            "available": bool(status.get("available")),
+            "trained": bool(status.get("trained")),
+            "validated": bool(status.get("validated")),
+            "reason": status.get("reason", ""),
+            "validation": status.get("validation"),
+        }
+    return out
+
+
 # ─────────────────────────────────────────────────────────────
 # Overview / dashboard
 # ─────────────────────────────────────────────────────────────
@@ -155,9 +180,14 @@ def overview(record: dict) -> dict:
         "graph_summary": record.get("graph_summary", {}) or {},
         "temporal_summary": tsum,
         "analysis_mode": record.get("analysis_mode", "Lightweight Graph Analysis"),
+        "schema_version": record.get("schema_version", 1),
         "llm_available": bool(record.get("llm_available")),
+        "llm_used": bool(record.get("llm_used")),
         "setgn_active": _setgn_active(record),
         "gcn_active": _gcn_active(record),
+        "scoring": scoring_for(record),
+        "model_status": _model_summary(record),
+        "stage_status": record.get("stage_status") or {},
         "evaluation_available": bool(evaluation.get("sufficient_data")),
         "candidate_count": len(candidates),
         "research_gap_count": len(research_gaps),
@@ -202,8 +232,11 @@ def insights(record: dict) -> dict:
     ]
     connection = final.get("connection")
     provenance = (record.get("provenance", {}) or {}).get(connection) if connection else None
+    if "source" not in final:  # legacy records
+        final["source"] = "gemini" if final.get("novelty") is not None else "template"
     return {
         "llm_available": bool(record.get("llm_available")),
+        "llm_used": bool(record.get("llm_used")) or final["source"].startswith("gemini"),
         "final_result": final,
         "supporting_papers": supporting,
         "provenance": provenance,
@@ -226,7 +259,12 @@ def candidates_view(record: dict) -> dict:
                 "domain_b": concept_domains.get(cand.get("concept_b"), {}).get("domain", ""),
             },
         )
-    return {"analysis_mode": record.get("analysis_mode", ""), "candidates": candidates}
+    return {
+        "analysis_mode": record.get("analysis_mode", ""),
+        "scoring": scoring_for(record),
+        "excluded_pairs": record.get("excluded_pairs") or {},
+        "candidates": candidates,
+    }
 
 
 def feedback_context_id(record: dict) -> Optional[str]:
@@ -256,12 +294,18 @@ def personalized_view(record: dict, state) -> dict:
     ``compute_personalized_rankings`` using the current feedback profile.
     The base model is never retrained; only the 0.70/0.15/0.15 re-ranking runs.
     """
-    from services.user_feedback import compute_personalized_rankings, get_user_profile_summary
+    from api.state import ApiError
+    from services.user_feedback import (
+        FeedbackStoreError, compute_personalized_rankings, get_user_profile_summary,
+    )
 
     context_id = feedback_context_id(record)
     concept_domains = record.get("concept_domains", {}) or {}
     candidates = _candidates(record)
-    profile = get_user_profile_summary(context_id)
+    try:
+        profile = get_user_profile_summary(context_id)
+    except FeedbackStoreError as exc:
+        raise ApiError(503, f"Feedback store unavailable: {exc}") from exc
 
     concepts = {c.get("concept_a", "") for c in candidates} | {c.get("concept_b", "") for c in candidates}
     concepts |= set(profile.get("preferred_concepts", {}).keys())
@@ -281,29 +325,51 @@ def personalized_view(record: dict, state) -> dict:
     }
 
 
-def record_feedback(record: dict, state, payload) -> dict:
-    from services.user_feedback import record_feedback as _record
+def _check_candidate(record: dict, candidate_id: str, concept_a: str, concept_b: str) -> None:
+    from api.state import ApiError
 
-    concept_domains = record.get("concept_domains", {}) or {}
     known = {
         (c.get("candidate_id"), c.get("concept_a"), c.get("concept_b"))
         for c in _candidates(record)
     }
-    if (payload.candidate_id, payload.concept_a, payload.concept_b) not in known:
-        from api.state import ApiError
-
+    if (candidate_id, concept_a, concept_b) not in known:
         raise ApiError(404, "Candidate not found in this analysis.")
 
-    with state.feedback_lock:
-        _record(
-            payload.candidate_id,
-            payload.concept_a,
-            payload.concept_b,
-            payload.feedback_type,
-            concept_domains.get(payload.concept_a, {}).get("domain", ""),
-            concept_domains.get(payload.concept_b, {}).get("domain", ""),
-            context_id=feedback_context_id(record),
-        )
+
+def record_feedback(record: dict, state, payload) -> dict:
+    """Record (or replace) feedback for one pair; repeating the same feedback is a no-op."""
+    from api.state import ApiError
+    from services.user_feedback import FeedbackStoreError, record_feedback as _record
+
+    _check_candidate(record, payload.candidate_id, payload.concept_a, payload.concept_b)
+    concept_domains = record.get("concept_domains", {}) or {}
+    try:
+        with state.feedback_lock:
+            _record(
+                payload.candidate_id,
+                payload.concept_a,
+                payload.concept_b,
+                payload.feedback_type,
+                concept_domains.get(payload.concept_a, {}).get("domain", ""),
+                concept_domains.get(payload.concept_b, {}).get("domain", ""),
+                context_id=feedback_context_id(record),
+            )
+    except FeedbackStoreError as exc:
+        raise ApiError(503, f"Feedback could not be saved: {exc}") from exc
+    return personalized_view(record, state)
+
+
+def remove_feedback(record: dict, state, payload) -> dict:
+    """Undo feedback for one pair."""
+    from api.state import ApiError
+    from services.user_feedback import FeedbackStoreError, remove_feedback as _remove
+
+    _check_candidate(record, payload.candidate_id, payload.concept_a, payload.concept_b)
+    try:
+        with state.feedback_lock:
+            _remove(payload.concept_a, payload.concept_b, context_id=feedback_context_id(record))
+    except FeedbackStoreError as exc:
+        raise ApiError(503, f"Feedback could not be updated: {exc}") from exc
     return personalized_view(record, state)
 
 
@@ -313,21 +379,40 @@ def record_feedback(record: dict, state, payload) -> dict:
 
 
 def research_gaps_view(record: dict) -> dict:
+    from services.research_gap_detector import GAP_WEIGHTS
+
     gaps = record.get("research_gaps", []) or []
+    scores = [g["gap_score"] for g in gaps if isinstance(g.get("gap_score"), (int, float))]
     return {
         "available": "research_gaps" in record,
+        "scope": "corpus",
+        "scope_note": (
+            "Gaps are relative to the uploaded papers only. A pair that is rare here may be "
+            "well studied in the wider literature."
+        ),
+        "score_type": "heuristic",
+        "weights": GAP_WEIGHTS,
         "research_gaps": gaps,
         "total": len(gaps),
-        "average_gap_score": (sum(g.get("gap_score", 0) for g in gaps) / len(gaps)) if gaps else None,
+        "average_gap_score": (sum(scores) / len(scores)) if scores else None,
         "high_potential_count": sum(1 for g in gaps if g.get("status") == "high_potential_candidate"),
     }
 
 
 def cross_domain_view(record: dict) -> dict:
+    from services.domain_analyzer import CROSS_DOMAIN_WEIGHTS
+
     discoveries = record.get("cross_domain_discoveries", []) or []
     pairs = sorted({f"{d.get('domain_a')} ↔ {d.get('domain_b')}" for d in discoveries})
     return {
         "available": "cross_domain_discoveries" in record,
+        "score_type": "heuristic",
+        "weights": CROSS_DOMAIN_WEIGHTS,
+        "formula": (
+            "cross_domain_score = weighted mean of the available components "
+            + ", ".join(f"{w:.2f} × {k}" for k, w in CROSS_DOMAIN_WEIGHTS.items())
+            + " (weights renormalised over components that exist)"
+        ),
         "domains": domain_names(),
         "discoveries": discoveries,
         "domain_pairs": pairs,
@@ -353,6 +438,30 @@ def provenance_view(record: dict) -> dict:
 # ─────────────────────────────────────────────────────────────
 
 
+_GRAPH_CACHE: "OrderedDict[str, Any]" = OrderedDict()
+_GRAPH_CACHE_LOCK = threading.Lock()
+_GRAPH_CACHE_SIZE = 8
+
+
+def _graph_for(record: dict):
+    """build_graph(papers) cached per analysis id (records are immutable once saved)."""
+    from services.graph_builder import build_graph
+
+    key = record.get("analysis_id")
+    if key:
+        with _GRAPH_CACHE_LOCK:
+            if key in _GRAPH_CACHE:
+                _GRAPH_CACHE.move_to_end(key)
+                return _GRAPH_CACHE[key]
+    G = build_graph(record.get("papers", []) or [])
+    if key:
+        with _GRAPH_CACHE_LOCK:
+            _GRAPH_CACHE[key] = G
+            while len(_GRAPH_CACHE) > _GRAPH_CACHE_SIZE:
+                _GRAPH_CACHE.popitem(last=False)
+    return G
+
+
 def graph_view(record: dict, max_nodes: int = 60, min_weight: int = 1, focus: Optional[str] = None) -> dict:
     """
     Rebuild the co-occurrence graph from the stored paper concept lists with
@@ -360,10 +469,8 @@ def graph_view(record: dict, max_nodes: int = 60, min_weight: int = 1, focus: Op
     return a node/edge list. Large graphs are trimmed to the highest-degree
     nodes for display; graph_summary always describes the complete graph.
     """
-    from services.graph_builder import build_graph
-
     papers = record.get("papers", []) or []
-    G = build_graph(papers)
+    G = _graph_for(record)
     concept_domains = record.get("concept_domains", {}) or {}
     candidates = record.get("candidates", []) or []
     highlight = set()
@@ -463,25 +570,23 @@ def papers_view(record: dict) -> dict:
 
 
 def technical_view(record: dict) -> dict:
-    from services.gnn_model import GNN_AVAILABLE
-
-    setgn_active = _setgn_active(record)
-    gnn_active = bool(GNN_AVAILABLE) and _gcn_active(record)
-    if setgn_active:
-        formula = "candidate_score = 0.50 × setgn_score + 0.30 × graph_score + 0.20 × semantic_similarity"
-    elif gnn_active:
-        formula = "candidate_score = 0.40 × graph_score + 0.30 × semantic_similarity + 0.30 × independent_gcn_score"
-    else:
-        formula = "candidate_score = 0.57 × graph_score + 0.43 × semantic_similarity"
+    """Formulas and model status exactly as stored with this analysis."""
+    scoring = scoring_for(record)
     evaluation = record.get("evaluation", {}) or {}
     diagnostics = record.get("diagnostics", {}) or {}
     return {
-        "candidate_formula": formula,
-        "graph_score_formula": "graph_score = 0.45 × centrality + 0.30 × bridge_score + 0.25 × novelty_bonus",
+        "candidate_formula": scoring.get("formula"),
+        "graph_score_formula": scoring.get("graph_score_formula"),
+        "scoring": scoring,
+        "model_status": _model_summary(record),
+        "stage_status": record.get("stage_status") or {},
+        "excluded_pairs": record.get("excluded_pairs") or {},
+        "schema_version": record.get("schema_version", 1),
+        "setgn_active": _setgn_active(record),
+        "gcn_active": _gcn_active(record),
         "analysis_mode": record.get("analysis_mode", "N/A"),
         "llm_available": bool(record.get("llm_available")),
-        "setgn_active": setgn_active,
-        "gcn_active": gnn_active,
+        "llm_used": bool(record.get("llm_used")),
         "analysis_id": record.get("analysis_id"),
         "graph_summary": record.get("graph_summary", {}) or {},
         "paper_graph_contributions": diagnostics.get("paper_graph_contributions", []),
@@ -497,32 +602,52 @@ def technical_view(record: dict) -> dict:
 
 def assistant_reply(record: dict, query: str, history: list[dict]) -> dict:
     """
-    Call the existing research assistant exactly as app.py did: the new user
-    message is appended to the conversation before the call, and the service
-    receives the full analysis result.
+    Answer one question from the stored analysis. The reply carries its real
+    source: "gemini", "rule_based" or "insufficient_evidence" (no LLM call is
+    made when the question's topic words do not occur in the corpus).
     """
     from services.llm_service import LLMService
-    from services.research_assistant import query_research_assistant
+    from services.research_assistant import answer_research_question
 
     conversation = [{"role": m["role"], "content": m["content"]} for m in history]
-    conversation.append({"role": "user", "content": query})
-    reply = query_research_assistant(
+    answer = answer_research_question(
         user_query=query,
         analysis_result=record,
         conversation_history=conversation,
     )
-    return {"reply": reply, "llm_available": LLMService().is_available}
+    return {
+        "reply": answer["reply"],
+        "source": answer["source"],
+        "model": answer.get("model"),
+        "llm_used": answer["source"] == "gemini",
+        "llm_available": LLMService().is_available,
+        "evidence_paper_ids": [pid for pid in answer["evidence"].get("paper_ids", []) if pid],
+    }
 
 
 def history_list() -> dict:
     from services.history_service import get_history_stats, list_analyses
 
+    analyses = list_analyses()  # scanned once, shared by the stats
     items = []
-    for item in list_analyses():
+    for item in analyses:
         item = dict(item)
         item.pop("filepath", None)  # do not expose server paths
         items.append(item)
-    return {"stats": get_history_stats(), "analyses": items}
+    return {"stats": get_history_stats(analyses), "analyses": items}
+
+
+def history_delete(analysis_id: str) -> None:
+    """Delete one saved analysis at the user's explicit request."""
+    from api.state import ApiError
+    from services.history_service import delete_analysis, is_valid_analysis_id
+
+    if not is_valid_analysis_id(analysis_id):
+        raise ApiError(404, "Analysis not found.")
+    if not delete_analysis(analysis_id):
+        raise ApiError(404, f"Analysis '{analysis_id}' was not found in history.")
+    with _GRAPH_CACHE_LOCK:
+        _GRAPH_CACHE.pop(analysis_id, None)
 
 
 def config_payload(settings) -> dict:

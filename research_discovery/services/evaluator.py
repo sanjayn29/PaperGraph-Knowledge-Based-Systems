@@ -6,32 +6,34 @@ Evaluation metrics for PaperGraph's link-prediction task.
 Implements the evaluation protocol from the base paper:
   - AUC (Area Under the ROC Curve)
   - Average Precision (AP)
-  - Precision@K (P@K) for K ∈ {10, 50, 100}
-    - Recall@K and Hits@K for K ∈ {10, 50, 100}
-  - NDCG@K for K ∈ {10, 50, 100}
+  - Precision@K, Recall@K, NDCG@K over one global ranked list of pairs
+  - Hits@K in the OGB link-prediction sense: the fraction of positive pairs
+    scored above the K-th highest-scoring negative (None when there are
+    fewer than K negatives)
 
-The evaluator currently represents one global ranked list of concept pairs,
-not multiple source-node queries. Query-level MRR is therefore not reported.
+The evaluator ranks one global list of concept pairs, not per-node queries,
+so query-level MRR is not reported.
 
-Temporal split evaluation
-─────────────────────────
-Evaluation uses historical concept pairs for training and held-out
-FUTURE pairs (from later papers) as test positives. Random concept
-pairs not seen in any paper serve as negatives.
-
-This matches the base paper's future-link-prediction setup.
+Protocol (see analysis_pipeline._run_evaluation)
+────────────────────────────────────────────────
+Chronological train / validation / test split by publication year. The
+candidate universe is every pair of concepts that appear in the TRAINING
+period and were never observed together before the test period. Positives
+are those pairs that co-occur for the first time in the test period;
+negatives are the remaining unobserved pairs. Pairs already seen in the
+training or validation period are excluded, so recurrence is not rewarded.
 
 Baselines
 ─────────
-1. Random           — random uniform scores
-2. Static graph     — centrality-based graph_score from graph_analyzer
-3. SE-TGN           — trained temporal GNN scores
+Random, common neighbours, static graph score, semantic similarity, the
+independent GCN and SE-TGN, all scored on the same pairs and labels.
 
 Graceful degradation
 ────────────────────
-- If scikit-learn is not installed → returns a message dict only
-- If < 10 events in test set → returns "Insufficient data" message
-- Never fabricates metrics
+- scikit-learn missing → message dict only
+- fewer than _MIN_TEST_POSITIVES positives → "insufficient data"
+- metrics are never fabricated; constant score lists are flagged because
+  their ranking metrics only reflect tie-breaking order
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Minimum test-set positives required to report meaningful metrics
 _MIN_TEST_POSITIVES = 3
 _DEFAULT_K_VALUES = [10, 50, 100]
-SUPPORTED_ABLATION_VARIANTS = {"full", "graph_only", "semantic_only"}
+SUPPORTED_ABLATION_VARIANTS = {"se_tgn_only", "graph_only", "semantic_only"}
 
 # ─────────────────────────────────────────────────────────────
 # Optional scikit-learn import
@@ -131,13 +133,15 @@ def compute_metrics(
         logger.warning("AUC/AP computation failed: %s", exc)
         return {"sufficient_data": False, "message": f"Metric computation error: {exc}"}
 
-    # P@K and NDCG@K
-    sorted_indices = np.argsort(y_score)[::-1]
+    # Stable descending sort: ties keep the caller's (label-independent) pair order.
+    sorted_indices = np.argsort(-y_score, kind="stable")
     sorted_true = y_true[sorted_indices]
+    neg_sorted = np.sort(y_score[y_true == 0])[::-1]
+    pos_scores = y_score[y_true == 1]
 
     precision_at_k: dict[str, float] = {}
     recall_at_k: dict[str, float] = {}
-    hits_at_k: dict[str, float] = {}
+    hits_at_k: dict[str, Optional[float]] = {}
     ndcg_at_k: dict[str, float] = {}
 
     for k in k_values:
@@ -145,7 +149,11 @@ def compute_metrics(
         top_k = sorted_true[:actual_k]
         precision_at_k[f"p@{k}"] = float(top_k.sum() / actual_k) if actual_k > 0 else 0.0
         recall_at_k[f"recall@{k}"] = float(top_k.sum() / n_pos) if n_pos > 0 else 0.0
-        hits_at_k[f"hits@{k}"] = 1.0 if top_k.sum() > 0 else 0.0
+        if n_neg >= k:
+            threshold = neg_sorted[k - 1]
+            hits_at_k[f"hits@{k}"] = float((pos_scores > threshold).mean())
+        else:
+            hits_at_k[f"hits@{k}"] = None
 
         try:
             # ndcg_score expects 2D arrays
@@ -165,11 +173,13 @@ def compute_metrics(
         "ap": round(ap, 4),
         "precision_at_k": {k: round(v, 4) for k, v in precision_at_k.items()},
         "recall_at_k": {k: round(v, 4) for k, v in recall_at_k.items()},
-        "hits_at_k": {k: round(v, 4) for k, v in hits_at_k.items()},
+        "hits_at_k": {k: (None if v is None else round(v, 4)) for k, v in hits_at_k.items()},
         "ndcg_at_k": {k: round(v, 4) for k, v in ndcg_at_k.items()},
         "n_positive": n_pos,
         "n_negative": n_neg,
         "n_total": len(predictions),
+        "constant_scores": bool(np.ptp(y_score) < 1e-12),
+        "positive_rate": round(n_pos / len(y_true), 6),
     }
 
 
@@ -220,9 +230,9 @@ def run_evaluation_variant(
             f"Supported variants: {sorted(SUPPORTED_ABLATION_VARIANTS)}"
         )
 
-    if variant == "full":
+    if variant == "se_tgn_only":
         if setgn_scores is None:
-            raise ValueError("The full variant requires leakage-free SE-TGN scores.")
+            raise ValueError("The se_tgn_only variant requires leakage-free SE-TGN scores.")
         scores = setgn_scores
     elif variant == "graph_only":
         scores = graph_scores
@@ -233,6 +243,23 @@ def run_evaluation_variant(
 
     predictions = {pair: scores.get(pair, 0.0) for pair in all_pairs}
     return compute_metrics(predictions, test_positives, k_values)
+
+
+def common_neighbour_scores(
+    all_pairs: list[tuple[str, str]],
+    graph,
+) -> dict[tuple[str, str], float]:
+    """Number of common neighbours in ``graph`` (a training-period graph)."""
+    import networkx as nx
+
+    scores: dict[tuple[str, str], float] = {}
+    for a, b in all_pairs:
+        if graph.has_node(a) and graph.has_node(b):
+            scores[(a, b)] = float(len(list(nx.common_neighbors(graph, a, b))))
+        else:
+            scores[(a, b)] = 0.0
+    return scores
+
 
 def baseline_random_scores(
     all_pairs: list[tuple[str, str]],
@@ -251,6 +278,8 @@ def run_baseline_comparison(
     setgn_scores: Optional[dict[tuple[str, str], float]],
     semantic_scores: Optional[dict[tuple[str, str], float]] = None,
     k_values: list[int] = _DEFAULT_K_VALUES,
+    common_neighbours: Optional[dict[tuple[str, str], float]] = None,
+    combined_scores: Optional[dict[tuple[str, str], float]] = None,
 ) -> dict:
     """
     Run evaluation for all available baselines and return a comparison dict.
@@ -279,6 +308,10 @@ def run_baseline_comparison(
     graph_pred = {p: graph_scores.get(p, 0.0) for p in all_pairs}
     results["Static Graph"] = compute_metrics(graph_pred, test_positives, k_values)
 
+    if common_neighbours is not None:
+        cn_pred = {p: common_neighbours.get(p, 0.0) for p in all_pairs}
+        results["Common Neighbours"] = compute_metrics(cn_pred, test_positives, k_values)
+
     if semantic_scores is not None:
         semantic_pred = {p: semantic_scores.get(p, 0.0) for p in all_pairs}
         results["Semantic-only"] = compute_metrics(semantic_pred, test_positives, k_values)
@@ -292,6 +325,11 @@ def run_baseline_comparison(
     if setgn_scores is not None:
         setgn_pred = {p: setgn_scores.get(p, 0.0) for p in all_pairs}
         results["SE-TGN"] = compute_metrics(setgn_pred, test_positives, k_values)
+
+    # The ranking formula PaperGraph actually uses (scoring.combine)
+    if combined_scores is not None:
+        combined_pred = {p: combined_scores.get(p, 0.0) for p in all_pairs}
+        results["PaperGraph Ranking"] = compute_metrics(combined_pred, test_positives, k_values)
 
     return results
 

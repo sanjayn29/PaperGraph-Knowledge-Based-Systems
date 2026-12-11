@@ -2,9 +2,9 @@ import { CheckCircle2, XCircle } from 'lucide-react'
 import { Card, CardBody, CardHeader, Collapsible, Disclaimer, PageHeader } from '../components/common'
 
 const EXTENSIONS = [
-  ['SE-TGN & Temporal Graph', 'Base methodology', 'Trained on thousands of timestamped papers', 'Continuous GRU NodeMemory + TimeEncode on the user corpus'],
+  ['SE-TGN & Temporal Graph', 'Base methodology', 'Trained on thousands of timestamped papers', 'GRU node memory + time encoding trained on the uploaded corpus; used for ranking only after passing chronological validation'],
   ['CREF & GIC', 'Base methodology', 'Multi-dimension rubric + hypothesis generation', 'Gemini-powered CREF scores & structured insight generation'],
-  ['Quantitative Evaluation', 'Base methodology', 'AUC, AP, P@10, Recall@10, Hits@10, NDCG@10', 'scikit-learn evaluator comparing Random, Graph, GCN and SE-TGN'],
+  ['Quantitative Evaluation', 'Base methodology', 'AUC, AP, P@10, Recall@10, Hits@10, NDCG@10', 'Leakage-free new-link evaluation comparing Random, Common Neighbours, Graph, Semantic, GCN, SE-TGN and the app ranking on the same pairs'],
   ['1. Research Gap Detection', 'Our contribution', 'Not implemented', 'Multi-factor gap scoring (semantic, structural, temporal, cross-domain)'],
   ['2. Evidence / Provenance', 'Our contribution', 'Not implemented', 'Traceable paper citations, graph topology evidence and strength scores'],
   ['3. Human-in-the-Loop Feedback', 'Our contribution', 'Static ranking only', 'Interactive ratings (Useful, High Value, Irrelevant, Save) + personalized re-ranking'],
@@ -31,8 +31,8 @@ export default function About() {
                 <li>Accepts 5–10 uploaded research PDFs as input</li>
                 <li>Extracts concepts/keywords from each paper</li>
                 <li>Builds a co-occurrence knowledge graph (NetworkX)</li>
-                <li>Orders co-occurrence events by publication year and scores future links with SE-TGN when PyTorch is available</li>
-                <li>Scores candidate concept pairs using graph metrics + semantic similarity (+ SE-TGN or an independent GCN signal)</li>
+                <li>Orders co-occurrence events by publication year and trains SE-TGN; its scores enter the ranking only if it beats simple baselines on a held-out later year</li>
+                <li>Ranks candidate concept pairs with an uncalibrated score from graph metrics + semantic similarity (+ SE-TGN / GCN only when validated)</li>
                 <li>Uses an LLM (Gemini) to evaluate top candidates on four dimensions (CREF-style)</li>
                 <li>Generates research insights including questions and a hypothesis (GIC-style)</li>
                 <li>Saves results to local JSON history files</li>

@@ -211,7 +211,7 @@ def test_train_setgn_insufficient_events():
 
 
 def test_train_setgn_excludes_held_out_events_from_memory_updates():
-    from services.se_tgn import SETGN, train_setgn
+    from services.se_tgn import train_setgn
 
     training_events = [
         TemporalEvent("A", "B", f"train_{year}", year, np.zeros(384))
@@ -223,25 +223,15 @@ def test_train_setgn_excludes_held_out_events_from_memory_updates():
         temporal_graph.add_event(event)
     temporal_graph.sort()
 
-    update_timestamps = []
-    original_process_event = SETGN.process_event
-
-    def tracked_process_event(self, src_idx, dst_idx, paper_emb, timestamp, memory):
-        update_timestamps.append(timestamp)
-        return original_process_event(self, src_idx, dst_idx, paper_emb, timestamp, memory)
-
-    with patch.object(SETGN, "process_event", tracked_process_event):
-        result = train_setgn(
-            temporal_graph,
-            {},
-            n_epochs=1,
-            training_events=training_events,
-            concept_names=["A", "B", "C", "D"],
-        )
-
+    result = train_setgn(
+        temporal_graph, {}, n_epochs=1,
+        training_events=training_events, concept_names=["A", "B", "C", "D"],
+    )
     assert result is not None
-    assert update_timestamps == [float(year) for year in range(2020, 2030)]
-    assert 2030.0 not in update_timestamps
+    _, memory, index = result
+    # Held-out concepts were never written to memory; no timestamp reaches 2030.
+    assert not bool(memory.seen[index["C"]]) and not bool(memory.seen[index["D"]])
+    assert float(memory.last_update.max()) == 2029.0
 
 
 # ─────────────────────────────────────────────────────────────
@@ -309,6 +299,121 @@ def test_compute_setgn_score_diagnostics_exposes_logits():
 
 
 # ─────────────────────────────────────────────────────────────
+# Regression tests for audit findings HAL-01, HAL-02, BUG-16, HAL-10
+# ─────────────────────────────────────────────────────────────
+
+def _structured_graph(seed: int = 0):
+    """Two concept communities over 5 years; pairs only co-occur within a community."""
+    rng = np.random.default_rng(seed)
+    group_a = [f"A{i}" for i in range(6)]
+    group_b = [f"B{i}" for i in range(6)]
+    emb = {c: rng.normal(size=384).astype(np.float32) for c in group_a + group_b}
+    papers = []
+    for year in range(2018, 2023):
+        for g_idx, group in enumerate((group_a, group_b)):
+            chosen = list(rng.choice(group, size=4, replace=False))
+            papers.append({"paper_id": f"p{year}_{g_idx}", "year": year,
+                           "year_estimated": False, "concepts": chosen})
+    from services.temporal_graph import build_temporal_events
+    tg, _ = build_temporal_events(papers, emb)
+    return tg, emb
+
+
+def test_gru_and_time_encoder_receive_gradients_and_update():
+    import torch
+    from services.se_tgn import SETGN, train_setgn
+
+    tg, emb = _structured_graph()
+    torch.manual_seed(42)
+    reference = SETGN().state_dict()
+    result = train_setgn(tg, emb, n_epochs=2, seed=42)
+    assert result is not None
+    trained = result[0].state_dict()
+    for name in ("gru.weight_ih", "gru.weight_hh", "time_encoder.freq", "link_predictor.0.weight"):
+        assert not torch.allclose(reference[name], trained[name]), f"{name} did not change"
+
+
+def test_backward_reaches_memory_parameters_directly():
+    import torch
+    from services.se_tgn import SETGN, NodeMemory
+
+    model = SETGN()
+    memory = NodeMemory(4)
+    model.update_memory(memory, torch.tensor([0, 1]), torch.tensor([2, 3]),
+                        torch.randn(2, 384), torch.tensor([2020.0, 2020.0]))
+    memory_2 = memory  # second update uses a non-zero gap → TimeEncode matters
+    model.update_memory(memory_2, torch.tensor([0]), torch.tensor([3]),
+                        torch.randn(1, 384), torch.tensor([2022.0]))
+    logit = model.pair_logits(memory_2, torch.tensor([0]), torch.tensor([1]), torch.tensor([2024.0]))
+    logit.sum().backward()
+    assert model.gru.weight_ih.grad is not None and model.gru.weight_ih.grad.abs().sum() > 0
+    assert model.time_encoder.freq.grad is not None and model.time_encoder.freq.grad.abs().sum() > 0
+
+
+def test_scores_vary_across_pairs_and_are_reproducible():
+    from services.se_tgn import compute_setgn_score_diagnostics
+
+    tg, emb = _structured_graph()
+    first = compute_setgn_score_diagnostics(tg, emb)
+    second = compute_setgn_score_diagnostics(tg, emb)
+    values = np.array(list(first["scores"].values()))
+    assert values.std() > 1e-3
+    assert first["scores"] == second["scores"]
+
+
+def test_query_time_changes_prediction():
+    from services.se_tgn import train_setgn
+
+    tg, emb = _structured_graph()
+    model, memory, index = train_setgn(tg, emb, n_epochs=2)
+    near = float(model.predict_logit(index["A0"], index["B0"], memory, query_time=2023))
+    far = float(model.predict_logit(index["A0"], index["B0"], memory, query_time=2040))
+    assert near != far
+
+
+def test_sample_negative_is_not_biased_to_first_concept():
+    import random as _random
+    from collections import Counter
+    from services.se_tgn import _sample_negative
+
+    concepts = [f"C{i}" for i in range(10)]
+    observed = {("C0", f"C{i}") for i in range(1, 8)}  # only C8, C9 valid for C0
+    rng = _random.Random(1)
+    counts = Counter(
+        _sample_negative(concepts, "C0", "C1", max_tries=1, positive_pairs=observed, rng=rng)
+        for _ in range(400)
+    )
+    assert set(counts) == {"C8", "C9"}
+    assert min(counts.values()) > 120  # roughly uniform, no fixed fallback
+
+
+def test_single_year_corpus_is_not_validated():
+    from services.se_tgn import validate_and_score_setgn
+
+    tg, emb = _make_tg(n_papers=1)
+    result = validate_and_score_setgn(tg, emb)
+    assert result["status"]["validated"] is False
+    assert result["status"]["reason"]
+
+
+def test_validation_reports_auc_and_baselines():
+    from services.se_tgn import validate_and_score_setgn
+
+    tg, emb = _structured_graph()
+    result = validate_and_score_setgn(tg, emb)
+    status = result["status"]
+    assert status["trained"] is True
+    validation = status["validation"]
+    assert validation["validation_year"] == 2022
+    if "se_tgn_auc" in validation:
+        assert 0.0 <= validation["se_tgn_auc"] <= 1.0
+        assert "common_neighbours" in validation["baselines"]
+    # Validated only when the gate actually passed.
+    if status["validated"]:
+        assert validation["se_tgn_auc"] >= 0.6
+
+
+# ─────────────────────────────────────────────────────────────
 # Status label tests (run without PyTorch too)
 # ─────────────────────────────────────────────────────────────
 
@@ -324,3 +429,26 @@ def test_setgn_status_label_inactive():
     label = setgn_status_label(n_events=0)
     assert "inactive" in label.lower() or "minimum" in label.lower()
 
+
+
+def test_evaluation_scorer_uses_training_vocabulary_and_test_query_time():
+    from services.se_tgn import score_setgn_for_evaluation
+
+    concepts = [f"c{i}" for i in range(8)]
+    rng = np.random.default_rng(0)
+    events = []
+    for year in (2018, 2019, 2020):
+        for k in range(12):
+            a, b = rng.choice(concepts, 2, replace=False)
+            events.append(TemporalEvent(a, b, f"p{year}_{k}", year, rng.random(384).astype(np.float32)))
+    val = [TemporalEvent("c0", "c7", "pv", 2021, np.zeros(384, dtype=np.float32)),
+           TemporalEvent("c0", "unseen", "pv", 2021, np.zeros(384, dtype=np.float32))]
+    pairs = [("c0", "c1"), ("c2", "c3"), ("c0", "unseen")]
+
+    out = score_setgn_for_evaluation(events, val, concepts, pairs, 2022.0, seed=1)
+    assert out is not None
+    assert set(out["scores"]) == {("c0", "c1"), ("c2", "c3")}  # unseen concept not scored
+    again = score_setgn_for_evaluation(events, val, concepts, pairs, 2022.0, seed=1)
+    assert out["scores"] == again["scores"]
+    later = score_setgn_for_evaluation(events, val, concepts, pairs, 2030.0, seed=1)
+    assert later["scores"] != out["scores"]  # query time is a real model input

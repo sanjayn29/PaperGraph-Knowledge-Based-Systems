@@ -36,8 +36,9 @@ const sessionWith = (n) => ({
     filename: `paper${i}.pdf`,
     size: 1000,
     detected_year: i === 0 ? null : 2020 + i,
-    year_source: i === 0 ? 'estimated' : 'metadata',
-    year: i === 0 ? 2024 : 2020 + i,
+    year_source: i === 0 ? 'estimated' : 'citation_header',
+    year: i === 0 ? null : 2020 + i,
+    looks_like_research: i !== 2,
     preview: { title: `Paper ${i}`, authors: [], abstract: '' },
   })),
 })
@@ -51,6 +52,40 @@ beforeEach(() => {
 })
 
 describe('Upload workflow', () => {
+  it('starts without inventing a year for files whose year is unknown', async () => {
+    api.uploadPapers.mockResolvedValue(sessionWith(5))
+    api.startAnalysis.mockResolvedValue({ job_id: 'job2', status: 'queued', step: 0, total: 9, progress: 0, message: 'Queued' })
+    const user = userEvent.setup()
+    renderPage(<Upload />)
+    await user.upload(document.getElementById('pdf-input'), ['a', 'b', 'c', 'd', 'e'].map((n) => pdf(`${n}.pdf`)))
+    await screen.findByLabelText('Year', { selector: '#year-f0' })
+    await user.click(screen.getByRole('button', { name: /Run analysis/ }))
+    await waitFor(() => expect(api.startAnalysis).toHaveBeenCalled())
+    expect(api.updateYears).not.toHaveBeenCalled()
+  })
+
+  it('keeps polling through a transient network error', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      sessionStorage.setItem('pg.activeJob', '"jobX"')
+      const running = { job_id: 'jobX', status: 'running', step: 3, total: 9, progress: 33, message: 'Working' }
+      api.jobStatus
+        .mockResolvedValueOnce(running) // restore on mount
+        .mockRejectedValueOnce(Object.assign(new Error('Network Error'), { request: {} }))
+        .mockResolvedValue({ ...running, step: 4, message: 'Still working' })
+      renderPage(<Upload />)
+      expect(await screen.findByText(/Working/)).toBeInTheDocument()
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(await screen.findByText(/retrying \(1\/10\)/)).toBeInTheDocument()
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(await screen.findByText(/Still working/)).toBeInTheDocument()
+      expect(sessionStorage.getItem('pg.activeJob')).toBe('"jobX"')
+    } finally {
+      vi.useRealTimers()
+      sessionStorage.clear()
+    }
+  })
+
   it('rejects non-PDF files on the client', async () => {
     const user = userEvent.setup({ applyAccept: false })
     renderPage(<Upload />)
@@ -68,7 +103,10 @@ describe('Upload workflow', () => {
     await user.upload(document.getElementById('pdf-input'), [pdf('a.pdf'), pdf('b.pdf'), pdf('c.pdf')])
     expect(await screen.findByText(/Please upload at least 5 PDFs \(you have 3\)/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Run analysis/ })).toBeDisabled()
-    expect(screen.getByText('estimated — please verify')).toBeInTheDocument()
+    expect(screen.getByText('not detected — enter the year')).toBeInTheDocument()
+    expect(screen.getByText('May not be a research paper')).toBeInTheDocument()
+    // An undetected year is left empty instead of being silently set to a default.
+    expect(screen.getByLabelText('Year', { selector: '#year-f0' })).toHaveValue(null)
   })
 
   it('sends corrected years and starts the analysis', async () => {

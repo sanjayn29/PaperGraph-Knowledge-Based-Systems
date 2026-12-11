@@ -186,7 +186,14 @@ def test_multiple_upload_metadata_correction_and_limits(client):
     # Year correction: valid and out-of-range.
     fid = body["files"][0]["file_id"]
     res = client.patch(f"/api/papers/{sid}/metadata", json={"years": {fid: 2015}})
-    assert res.status_code == 200 and res.json()["files"][0]["year"] == 2015
+    edited = res.json()["files"][0]
+    assert res.status_code == 200 and edited["year"] == 2015
+    assert edited["year_source"] == "manual" and edited["year_edited"] is True
+    # Confirming the detected year keeps its detected source.
+    other = body["files"][1]
+    res = client.patch(f"/api/papers/{sid}/metadata", json={"years": {other["file_id"]: other["detected_year"]}})
+    confirmed = res.json()["files"][1]
+    assert confirmed["year_edited"] is False and confirmed["year_source"] == "citation_header"
     assert client.patch(f"/api/papers/{sid}/metadata", json={"years": {fid: 1900}}).status_code == 422
     assert client.patch(f"/api/papers/{sid}/metadata", json={"years": {"nope": 2020}}).status_code == 404
 
@@ -199,6 +206,19 @@ def test_multiple_upload_metadata_correction_and_limits(client):
     # Remove a file.
     res = client.delete(f"/api/papers/{sid}/files/{fid}")
     assert res.status_code == 200 and res.json()["file_count"] == 9
+
+
+def test_upload_rejects_duplicate_content_and_broken_pdfs(client):
+    data = make_pdf("Same Paper", 2020, "deep learning")
+    res = _upload(client, [("one.pdf", data, "application/pdf"), ("two.pdf", data, "application/pdf")])
+    body = res.json()
+    assert body["file_count"] == 1
+    assert any("same content" in r["reason"] for r in body["rejected"])
+
+    broken = _upload(client, [("bad.pdf", b"%PDF-1.4 this is not a real pdf", "application/pdf")],
+                     session_id=body["session_id"]).json()
+    assert broken["file_count"] == 1
+    assert any("could not be opened" in r["reason"] for r in broken["rejected"])
 
 
 def test_unknown_ids_return_404(client):
@@ -233,7 +253,7 @@ def test_legacy_history_record_loads_in_every_section(client, isolated):
     assert client.get(f"/api/history/{aid}").json()["analysis_id"] == aid
 
 
-def test_temporal_view_counts_match_streamlit_logic(client, isolated):
+def test_temporal_view_counts_match_pipeline_logic(client, isolated):
     aid = _legacy_record(isolated / "history")
     temporal = client.get(f"/api/analysis/{aid}/temporal").json()
     # paper_001: C(3,2)=3 pairs in 2019, paper_002: C(2,2)=1 pair in 2020
@@ -311,19 +331,45 @@ def test_assistant_uses_gemini_with_grounded_context(client, isolated, monkeypat
 
     class FakeLLM:
         is_available = True
+        last_call = {"model": "fake-model"}
 
         def _call_llm(self, system_prompt, user_prompt):
             captured["system"], captured["user"] = system_prompt, user_prompt
-            return "I could not find sufficient evidence in the uploaded research corpus."
+            return "alpha and delta both appear in [paper_001]."
 
     monkeypatch.setattr(llm, "LLMService", FakeLLM)
     history = [{"role": "assistant", "content": "Hello!"}]
-    res = client.post(f"/api/analysis/{aid}/assistant", json={"query": "What about quantum gravity?", "history": history})
-    assert res.json()["reply"].startswith("I could not find sufficient evidence")
-    assert "alpha + delta" in captured["system"]  # corpus context is in the prompt
+    res = client.post(f"/api/analysis/{aid}/assistant",
+                      json={"query": "How are alpha and delta related?", "history": history})
+    body = res.json()
+    assert body["source"] == "gemini" and body["llm_used"] is True and body["model"] == "fake-model"
+    assert "alpha + delta" in captured["user"]  # corpus context is in the prompt
+    assert "<corpus>" in captured["user"]
     assert "I could not find sufficient evidence" in captured["system"]  # guardrail preserved
-    # app.py appended the new user message to the history before the call.
-    assert captured["user"].count("What about quantum gravity?") == 2
+    assert captured["user"].count("How are alpha and delta related?") == 1  # sent once
+
+
+def test_assistant_refuses_off_corpus_question_without_llm_call(client, isolated, monkeypatch):
+    aid = _legacy_record(isolated / "history")
+    import services.llm_service as llm
+
+    calls = []
+
+    class FakeLLM:
+        is_available = True
+        last_call: dict = {}
+
+        def _call_llm(self, *args):
+            calls.append(args)
+            return "invented answer"
+
+    monkeypatch.setattr(llm, "LLMService", FakeLLM)
+    res = client.post(f"/api/analysis/{aid}/assistant",
+                      json={"query": "What about quantum gravity?", "history": []})
+    body = res.json()
+    assert body["reply"] == "I could not find sufficient evidence in the uploaded research corpus."
+    assert body["source"] == "insufficient_evidence" and body["llm_used"] is False
+    assert calls == []
 
 
 # ── Serialization ─────────────────────────────────────────────
@@ -367,14 +413,97 @@ def test_full_pipeline_via_api(client, isolated):
                     "temporal", "evaluation", "papers", "technical", "personalized-ranking"]:
         assert client.get(f"/api/analysis/{aid}/{section}").status_code == 200, section
 
-    # Manual years (all files, as in app.py) were applied.
+    # Detected years were used with their real source (none was edited by the user).
     papers = client.get(f"/api/analysis/{aid}/papers").json()["papers"]
     assert sorted(p["year"] for p in papers) == [2018, 2019, 2020, 2021, 2022]
-    assert {p["year_source"] for p in papers} == {"manual"}
+    assert {p["year_source"] for p in papers} == {"citation_header"}
 
     # Full text is never persisted or returned.
     assert "full_text" not in client.get(f"/api/analysis/{aid}/results").text
 
     # Fallback insight is labelled as non-LLM.
     final = client.get(f"/api/analysis/{aid}/insights").json()["final_result"]
-    assert final["novelty"] is None and "Model-generated" in final["hypothesis"]
+    assert final["novelty"] is None and final["source"] == "template"
+    assert final["hypothesis"] is None  # no fabricated hypothesis without an LLM
+
+
+# ── Security / operational guards ─────────────────────────────
+
+
+def _client_with(monkeypatch, isolated, **overrides):
+    import dataclasses
+
+    import api.config as config
+    from api.state import AppState
+    from main import create_app
+
+    settings = dataclasses.replace(config.Settings(), warm_up_models=False, **overrides)
+    monkeypatch.setattr(config, "_settings", settings)
+    return TestClient(create_app(AppState(settings, upload_root=isolated / "uploads")))
+
+
+def test_responses_carry_request_id(client):
+    res = client.get("/api/health")
+    assert len(res.headers["X-Request-ID"]) == 16
+    res = client.get("/api/health", headers={"X-Request-ID": "abc-123"})
+    assert res.headers["X-Request-ID"] == "abc-123"
+    res = client.get("/api/health", headers={"X-Request-ID": "bad id\nwith newline"})
+    assert res.headers["X-Request-ID"] != "bad id\nwith newline"
+
+
+def test_api_token_is_enforced_when_configured(monkeypatch, isolated):
+    with _client_with(monkeypatch, isolated, api_token="s3cret") as c:
+        assert c.get("/api/health").status_code == 200  # health stays open
+        assert c.get("/api/history").status_code == 401
+        assert c.get("/api/history", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert c.get("/api/history", headers={"Authorization": "Bearer s3cret"}).status_code == 200
+
+
+def test_mutating_requests_are_rate_limited(monkeypatch, isolated):
+    with _client_with(monkeypatch, isolated, rate_limit_per_minute=2) as c:
+        codes = [c.post("/api/analysis/start", json={"session_id": "0" * 32}).status_code for _ in range(3)]
+        assert codes[:2] == [404, 404] and codes[2] == 429
+        assert c.get("/api/health").status_code == 200  # reads are not limited
+
+
+def test_oversized_request_body_is_rejected(monkeypatch, isolated):
+    with _client_with(monkeypatch, isolated, max_request_mb=1) as c:
+        res = c.post("/api/papers/upload", content=b"x" * (1024 * 1024 + 10),
+                     headers={"Content-Type": "application/octet-stream"})
+        assert res.status_code == 413
+
+
+def test_history_delete_and_feedback_undo(client, isolated):
+    aid = _legacy_record(isolated / "history")
+    fb = {"candidate_id": "cand_001", "concept_a": "alpha", "concept_b": "delta"}
+    res = client.post(f"/api/analysis/{aid}/feedback", json={**fb, "feedback_type": "saved"})
+    assert res.status_code == 200 and res.json()["profile"]["total_feedbacks"] == 1
+    # Same feedback again is idempotent.
+    res = client.post(f"/api/analysis/{aid}/feedback", json={**fb, "feedback_type": "saved"})
+    assert res.json()["profile"]["total_feedbacks"] == 1
+    res = client.post(f"/api/analysis/{aid}/feedback/remove", json=fb)
+    assert res.status_code == 200 and res.json()["profile"]["total_feedbacks"] == 0
+
+    assert client.delete(f"/api/history/{aid}").status_code == 204
+    assert client.get(f"/api/analysis/{aid}/overview").status_code == 404
+    assert client.delete(f"/api/history/{aid}").status_code == 404
+    assert client.delete("/api/history/..%2Fevil").status_code == 404
+
+
+def test_corrupt_feedback_store_returns_503(client, isolated):
+    aid = _legacy_record(isolated / "history")
+    import services.user_feedback as uf
+
+    uf._FEEDBACK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    uf._FEEDBACK_FILE.write_text("{not json", encoding="utf-8")
+    fb = {"candidate_id": "cand_001", "concept_a": "alpha", "concept_b": "delta", "feedback_type": "saved"}
+    res = client.post(f"/api/analysis/{aid}/feedback", json=fb)
+    assert res.status_code == 503
+    assert uf._FEEDBACK_FILE.read_text(encoding="utf-8") == "{not json"  # never overwritten
+
+
+def test_technical_view_reports_stored_scoring(client, isolated):
+    aid = _legacy_record(isolated / "history")
+    tech = client.get(f"/api/analysis/{aid}/technical").json()
+    assert tech["scoring"]["version"].startswith("1.x")
+    assert tech["candidate_formula"] == "candidate_score = 0.57 × graph + 0.43 × semantic"

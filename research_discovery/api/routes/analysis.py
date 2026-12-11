@@ -11,6 +11,7 @@ from api.dependencies import get_record, get_state
 from api.schemas import (
     AssistantRequest,
     AssistantResponse,
+    FeedbackRemoveRequest,
     FeedbackRequest,
     JobStatus,
     JsonObject,
@@ -79,6 +80,14 @@ def personalized_ranking(record: dict = Depends(get_record), state: AppState = D
 def feedback(body: FeedbackRequest, record: dict = Depends(get_record), state: AppState = Depends(get_state)) -> dict:
     """Record feedback (no model retraining) and return the updated personalized ranking."""
     return views.record_feedback(record, state, body)
+
+
+@router.post("/{analysis_id}/feedback/remove", response_model=JsonObject)
+def feedback_remove(
+    body: FeedbackRemoveRequest, record: dict = Depends(get_record), state: AppState = Depends(get_state),
+) -> dict:
+    """Undo the feedback recorded for one candidate pair."""
+    return views.remove_feedback(record, state, body)
 
 
 @router.get("/{analysis_id}/research-gaps", response_model=JsonObject)

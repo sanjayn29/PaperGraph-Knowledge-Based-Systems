@@ -155,3 +155,10 @@ research_discovery/.env
 # Temporary history data (exploratory runs, should not be shared or versioned)
 research_discovery/data/history/*.json
 !research_discovery/data/history/.gitkeep
+
+# Runtime feedback store (user data). NOTE: the file is still tracked from earlier
+# commits; untracking it needs `git rm --cached research_discovery/data/user_feedback.json`
+# (left for the maintainer to approve).
+research_discovery/data/user_feedback.json
+research_discovery/data/user_feedback.corrupt-*.json
+research_discovery/data/.tmp_*

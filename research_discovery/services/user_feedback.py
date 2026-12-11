@@ -1,17 +1,29 @@
 """
 user_feedback.py
 ────────────────
-Human-in-the-Loop Feedback & Personalized Ranking Engine for PaperGraph.
+Human-in-the-loop feedback and personalised re-ranking for PaperGraph.
 
-Allows researchers to interactively rate recommendations (👍 Interesting, 👎 Not Relevant,
-⭐ Highly Relevant, 🔖 Saved, etc.) and personalizes future candidate rankings without
-retraining the underlying SE-TGN model.
+Researchers can mark recommendations (Useful, High Value, Irrelevant, Save).
+The feedback re-ranks candidates *within the same analysis context*; it never
+retrains SE-TGN, the GCN, or any other model.
 
-Personalization Formula:
-PersonalizedScore =
-    0.70 * OriginalCandidateScore
-  + 0.15 * UserPreferenceScore
-  + 0.15 * FeedbackSimilarityScore
+Personalisation formula (only applied once feedback exists):
+    PersonalizedScore = 0.70 * OriginalCandidateScore
+                      + 0.15 * UserPreferenceScore
+                      + 0.15 * FeedbackSimilarityScore
+
+Storage guarantees (audit findings BUG-11, BUG-12, TEST-01)
+─────────────────────────────────────────────────────────────
+* Writes are atomic (temp file + ``os.replace``) and serialised with a lock.
+* A corrupt store is **never** silently replaced by an empty one. The bad file
+  is copied to ``user_feedback.corrupt-<timestamp>.json`` and a
+  ``FeedbackStoreError`` is raised, so no later save can overwrite real data.
+* Feedback is idempotent: one entry per (context, candidate pair). Re-sending
+  the same feedback changes nothing; sending a different type replaces the old
+  one. Profile weights are always recomputed from these entries, so repeated
+  clicks cannot stack weight.
+* The store location comes from ``PAPERGRAPH_DATA_DIR`` (default
+  ``research_discovery/data``) so tests and deployments can isolate it.
 """
 
 from __future__ import annotations
@@ -19,15 +31,23 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
 import numpy as np
+
+from utils.json_utils import safe_json_dump
 
 logger = logging.getLogger(__name__)
 
-_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR = Path(
+    os.getenv("PAPERGRAPH_DATA_DIR") or Path(__file__).resolve().parent.parent / "data"
+)
 _FEEDBACK_FILE = _DATA_DIR / "user_feedback.json"
+_STORE_LOCK = threading.RLock()
 
 WEIGHT_ORIGINAL = 0.70
 WEIGHT_PREFERENCE = 0.15
@@ -37,10 +57,16 @@ FEEDBACK_WEIGHTS: dict[str, float] = {
     "highly_relevant": 1.0,
     "interesting": 0.6,
     "saved": 0.4,
-    "already_known": -0.2,
-    "not_my_area": -0.5,
     "not_relevant": -0.8,
 }
+
+
+class FeedbackStoreError(RuntimeError):
+    """The feedback store exists but cannot be read safely."""
+
+
+def _now() -> str:
+    return datetime.now().isoformat()
 
 
 def _empty_profile() -> dict:
@@ -50,47 +76,115 @@ def _empty_profile() -> dict:
         "preferred_domains": {},
         "disliked_concepts": {},
         "feedback_history": [],
-        "last_updated": datetime.now().isoformat(),
+        "last_updated": _now(),
     }
 
 
-def _load_feedback_store() -> dict:
-    """Load the feedback store, preserving legacy top-level data."""
-    if not _FEEDBACK_FILE.exists():
-        return _empty_profile()
+def _feedback_path() -> Path:
+    # Read the module attribute at call time so tests can patch it.
+    return Path(_FEEDBACK_FILE)
 
+
+def _backup_corrupt_file(path: Path) -> Optional[Path]:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup = path.with_name(f"{path.stem}.corrupt-{stamp}{path.suffix}")
     try:
-        with open(_FEEDBACK_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as exc:
-        logger.warning("Failed to load user feedback profile: %s", exc)
+        shutil.copy2(path, backup)
+        return backup
+    except OSError as exc:  # pragma: no cover - depends on the filesystem
+        logger.error("Could not back up corrupt feedback store %s: %s", path, exc)
+        return None
+
+
+def _load_feedback_store() -> dict:
+    """
+    Load the whole feedback store.
+
+    Returns an empty store only when the file does not exist. If it exists but
+    cannot be parsed, it is backed up and ``FeedbackStoreError`` is raised.
+    """
+    path = _feedback_path()
+    if not path.exists():
         return _empty_profile()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        backup = _backup_corrupt_file(path)
+        logger.error(
+            "Feedback store %s is corrupt (%s). A copy was saved to %s. "
+            "The original file was left untouched.",
+            path, exc, backup,
+        )
+        raise FeedbackStoreError(
+            "The feedback store is corrupt and was not modified. "
+            f"A backup copy was saved as '{backup.name if backup else 'unavailable'}'."
+        ) from exc
+    except OSError as exc:
+        raise FeedbackStoreError(f"The feedback store could not be read: {exc}") from exc
+    if not isinstance(data, dict):
+        backup = _backup_corrupt_file(path)
+        raise FeedbackStoreError(
+            "The feedback store has an unexpected format and was not modified. "
+            f"Backup: '{backup.name if backup else 'unavailable'}'."
+        )
+    return data
+
+
+def _write_store(store: dict) -> None:
+    store["last_updated"] = _now()
+    if not safe_json_dump(store, _feedback_path()):
+        raise FeedbackStoreError("The feedback store could not be written.")
 
 
 def _load_user_profile(context_id: Optional[str] = None) -> dict:
-    """Load a context-scoped profile without assigning legacy data to it."""
+    """Load a context-scoped profile (or the legacy top-level profile)."""
     store = _load_feedback_store()
     if context_id:
-        contexts = store.get("contexts", {})
-        profile = contexts.get(context_id)
+        profile = store.get("contexts", {}).get(context_id)
         return profile if isinstance(profile, dict) else _empty_profile()
     return store
 
 
 def _save_user_profile(profile: dict, context_id: Optional[str] = None) -> None:
-    """Save a legacy or context-scoped profile to data/user_feedback.json."""
-    try:
-        _DATA_DIR.mkdir(parents=True, exist_ok=True)
-        profile["last_updated"] = datetime.now().isoformat()
+    """Persist one context profile (or the legacy top-level profile) atomically."""
+    with _STORE_LOCK:
+        store = _load_feedback_store()
+        profile["last_updated"] = _now()
         if context_id:
-            store = _load_feedback_store()
-            contexts = store.setdefault("contexts", {})
-            contexts[context_id] = profile
-            profile = store
-        with open(_FEEDBACK_FILE, "w", encoding="utf-8") as f:
-            json.dump(profile, f, indent=2)
-    except Exception as exc:
-        logger.warning("Failed to save user feedback profile: %s", exc)
+            store.setdefault("contexts", {})[context_id] = profile
+        else:
+            contexts = store.get("contexts")
+            store = dict(profile)
+            if contexts is not None:
+                store["contexts"] = contexts
+        _write_store(store)
+
+
+def _recompute_weights(profile: dict) -> None:
+    """Rebuild aggregate weights from the de-duplicated feedback entries."""
+    preferred: dict[str, float] = {}
+    disliked: dict[str, float] = {}
+    domains: dict[str, float] = {}
+    for entry in profile.get("feedback_history", []):
+        weight = float(FEEDBACK_WEIGHTS.get(entry.get("feedback_type"), 0.0))
+        for concept in (entry.get("concept_a"), entry.get("concept_b")):
+            if not concept:
+                continue
+            if weight > 0:
+                preferred[concept] = round(preferred.get(concept, 0.0) + weight, 6)
+            elif weight < 0:
+                disliked[concept] = round(disliked.get(concept, 0.0) + abs(weight), 6)
+        for domain in (entry.get("domain_a"), entry.get("domain_b")):
+            if domain and domain not in {"Unknown", "Uncertain"}:
+                domains[domain] = round(domains.get(domain, 0.0) + weight, 6)
+    profile["preferred_concepts"] = preferred
+    profile["disliked_concepts"] = disliked
+    profile["preferred_domains"] = domains
+
+
+def _pair_key(concept_a: str, concept_b: str) -> tuple[str, str]:
+    return (min(concept_a, concept_b), max(concept_a, concept_b))
 
 
 def record_feedback(
@@ -104,71 +198,83 @@ def record_feedback(
     context_id: Optional[str] = None,
 ) -> dict:
     """
-    Record user feedback for a candidate pair and update the user preference profile.
+    Record (or replace) feedback for a candidate pair and return the profile.
 
-    Parameters
-    ----------
-    candidate_id  : unique candidate identifier
-    concept_a     : first concept
-    concept_b     : second concept
-    feedback_type : one of ('highly_relevant', 'interesting', 'saved', 'already_known', 'not_my_area', 'not_relevant')
-    domain_a      : optional domain for concept_a
-    domain_b      : optional domain for concept_b
-    note          : optional user note
-    context_id    : analysis/session context for isolating feedback
-
-    Returns
-    -------
-    Updated profile dictionary.
+    Idempotent: one entry per pair and context. The same feedback twice is a
+    no-op; a different type replaces the previous entry.
     """
-    profile = _load_user_profile(context_id)
-    weight = FEEDBACK_WEIGHTS.get(feedback_type, 0.0)
+    if feedback_type not in FEEDBACK_WEIGHTS:
+        raise ValueError(f"Unsupported feedback type '{feedback_type}'.")
 
-    # 1. Update concept weights
-    for c in (concept_a, concept_b):
-        if not c:
-            continue
-        if weight > 0:
-            profile["preferred_concepts"][c] = profile["preferred_concepts"].get(c, 0.0) + weight
-        elif weight < 0:
-            profile["disliked_concepts"][c] = profile["disliked_concepts"].get(c, 0.0) + abs(weight)
+    with _STORE_LOCK:
+        profile = _load_user_profile(context_id)
+        history = [
+            entry for entry in profile.get("feedback_history", [])
+            if isinstance(entry, dict)
+        ]
+        key = _pair_key(concept_a, concept_b)
+        existing = next(
+            (e for e in history if _pair_key(e.get("concept_a", ""), e.get("concept_b", "")) == key),
+            None,
+        )
+        if existing and existing.get("feedback_type") == feedback_type:
+            return profile  # duplicate click: nothing changes
 
-    # 2. Update domain weights
-    for d in (domain_a, domain_b):
-        if d and d != "Unknown":
-            profile["preferred_domains"][d] = profile["preferred_domains"].get(d, 0.0) + weight
+        history = [e for e in history if e is not existing]
+        history.append({
+            "candidate_id": candidate_id,
+            "concept_a": concept_a,
+            "concept_b": concept_b,
+            "feedback_type": feedback_type,
+            "weight": FEEDBACK_WEIGHTS[feedback_type],
+            "domain_a": domain_a,
+            "domain_b": domain_b,
+            "note": note,
+            "timestamp": _now(),
+            "context_id": context_id,
+        })
+        profile["feedback_history"] = history
+        _recompute_weights(profile)
+        _save_user_profile(profile, context_id)
+        return profile
 
-    # 3. Add to feedback history
-    profile["feedback_history"].append({
-        "candidate_id": candidate_id,
-        "concept_a": concept_a,
-        "concept_b": concept_b,
-        "feedback_type": feedback_type,
-        "weight": weight,
-        "domain_a": domain_a,
-        "domain_b": domain_b,
-        "note": note,
-        "timestamp": datetime.now().isoformat(),
-        "context_id": context_id,
-    })
 
-    _save_user_profile(profile, context_id)
-    return profile
+def remove_feedback(concept_a: str, concept_b: str, context_id: Optional[str] = None) -> dict:
+    """Undo feedback for one pair in one context."""
+    with _STORE_LOCK:
+        profile = _load_user_profile(context_id)
+        key = _pair_key(concept_a, concept_b)
+        before = profile.get("feedback_history", [])
+        profile["feedback_history"] = [
+            e for e in before
+            if _pair_key(e.get("concept_a", ""), e.get("concept_b", "")) != key
+        ]
+        if len(profile["feedback_history"]) != len(before):
+            _recompute_weights(profile)
+            _save_user_profile(profile, context_id)
+        return profile
 
 
 def clear_user_profile(context_id: Optional[str] = None) -> None:
-    """Reset legacy or one context-scoped feedback profile."""
+    """
+    Reset one context's feedback. Without a context only the legacy top-level
+    profile is reset; other contexts are preserved.
+    """
     _save_user_profile(_empty_profile(), context_id)
 
 
 def get_user_profile_summary(context_id: Optional[str] = None) -> dict:
-    """Get context-scoped profile statistics for display in UI."""
+    """Context-scoped profile statistics for the UI."""
     profile = _load_user_profile(context_id)
     return {
         "total_feedbacks": len(profile.get("feedback_history", [])),
         "preferred_concepts": profile.get("preferred_concepts", {}),
         "preferred_domains": profile.get("preferred_domains", {}),
         "disliked_concepts": profile.get("disliked_concepts", {}),
+        "feedback_by_pair": {
+            f"{e.get('concept_a')} + {e.get('concept_b')}": e.get("feedback_type")
+            for e in profile.get("feedback_history", [])
+        },
     }
 
 
@@ -180,113 +286,90 @@ def compute_personalized_rankings(
     context_id: Optional[str] = None,
 ) -> list[dict]:
     """
-    Apply human-in-the-loop personalized reranking to candidates.
-
-    Returns
-    -------
-    List of candidates augmented with 'personalized_score', 'original_rank',
-    'personalized_rank', 'rank_delta', and 'personalization_reason'.
+    Apply personalised re-ranking. Returns copies of the candidates with
+    'personalized_score', 'original_rank', 'personalized_rank', 'rank_delta'
+    and 'personalization_reason'. Without feedback the order is unchanged.
     """
-    profile = custom_profile or _load_user_profile(context_id)
+    if custom_profile is not None:
+        profile = custom_profile
+    else:
+        try:
+            profile = _load_user_profile(context_id)
+        except FeedbackStoreError as exc:
+            logger.error("Personalisation skipped: %s", exc)
+            profile = _empty_profile()
     concept_domains = concept_domains or {}
 
     pref_concepts = profile.get("preferred_concepts", {})
     disl_concepts = profile.get("disliked_concepts", {})
     pref_domains = profile.get("preferred_domains", {})
-
     has_feedback = bool(pref_concepts or disl_concepts or pref_domains)
 
     ranked_candidates: list[dict] = []
-
     for orig_idx, cand in enumerate(candidates):
         ca = cand.get("concept_a", "")
         cb = cand.get("concept_b", "")
         dom_a = concept_domains.get(ca, {}).get("domain", "")
         dom_b = concept_domains.get(cb, {}).get("domain", "")
+        orig_score = float(cand.get("candidate_score") or 0.0)
 
-        orig_score = float(cand.get("candidate_score", 0.5))
-
+        cand_copy = dict(cand)
+        cand_copy["original_rank"] = orig_idx + 1
         if not has_feedback:
-            # No feedback yet — original rank equals personalized rank
-            cand_copy = dict(cand)
-            cand_copy["original_rank"] = orig_idx + 1
             cand_copy["personalized_rank"] = orig_idx + 1
             cand_copy["personalized_score"] = orig_score
             cand_copy["rank_delta"] = 0
-            cand_copy["personalization_reason"] = "Standard base-paper ranking (No feedback recorded yet)"
+            cand_copy["personalization_reason"] = "No feedback recorded yet (original ranking)."
             ranked_candidates.append(cand_copy)
             continue
 
-        # 1. User Preference Score based on explicit concept & domain boosts
-        pref_score = 0.5  # Neutral baseline
+        pref_score = 0.5
         reasons: list[str] = []
-
-        # Check positive concept boosts
-        boost_a = pref_concepts.get(ca, 0.0)
-        boost_b = pref_concepts.get(cb, 0.0)
-        if boost_a > 0 or boost_b > 0:
-            pref_score += min(0.4, 0.2 * (boost_a + boost_b))
-            reasons.append("Contains previously favored concept")
-
-        # Check negative concept penalties
-        pen_a = disl_concepts.get(ca, 0.0)
-        pen_b = disl_concepts.get(cb, 0.0)
-        if pen_a > 0 or pen_b > 0:
-            pref_score -= min(0.5, 0.25 * (pen_a + pen_b))
-            reasons.append("Contains previously downvoted concept")
-
-        # Check domain alignment
-        dom_boost_a = pref_domains.get(dom_a, 0.0)
-        dom_boost_b = pref_domains.get(dom_b, 0.0)
-        if dom_boost_a != 0 or dom_boost_b != 0:
-            pref_score += np.clip(0.1 * (dom_boost_a + dom_boost_b), -0.3, 0.3)
-            if dom_boost_a > 0 or dom_boost_b > 0:
-                reasons.append("Aligned with preferred research domain")
-
+        boost = pref_concepts.get(ca, 0.0) + pref_concepts.get(cb, 0.0)
+        if boost > 0:
+            pref_score += min(0.4, 0.2 * boost)
+            reasons.append("Contains a concept you marked as useful")
+        penalty = disl_concepts.get(ca, 0.0) + disl_concepts.get(cb, 0.0)
+        if penalty > 0:
+            pref_score -= min(0.5, 0.25 * penalty)
+            reasons.append("Contains a concept you marked as irrelevant")
+        dom_boost = pref_domains.get(dom_a, 0.0) + pref_domains.get(dom_b, 0.0)
+        if dom_boost != 0:
+            pref_score += float(np.clip(0.1 * dom_boost, -0.3, 0.3))
+            if dom_boost > 0:
+                reasons.append("Matches a domain you marked as useful")
         pref_score = float(np.clip(pref_score, 0.0, 1.0))
 
-        # 2. Feedback Similarity Score: semantic proximity to favored concepts
         sim_score = 0.5
         if concept_embeddings and pref_concepts:
             max_sim = 0.0
-            for favored_concept in pref_concepts:
-                if favored_concept in concept_embeddings:
-                    fav_emb = concept_embeddings[favored_concept]
-                    norm_f = np.linalg.norm(fav_emb)
-                    for test_concept in (ca, cb):
-                        if test_concept in concept_embeddings and norm_f > 1e-8:
-                            t_emb = concept_embeddings[test_concept]
-                            norm_t = np.linalg.norm(t_emb)
-                            if norm_t > 1e-8:
-                                cos_sim = float(np.dot(fav_emb, t_emb) / (norm_f * norm_t))
-                                if cos_sim > max_sim:
-                                    max_sim = cos_sim
+            for favored in pref_concepts:
+                fav = concept_embeddings.get(favored)
+                if fav is None:
+                    continue
+                norm_f = np.linalg.norm(fav)
+                for test_concept in (ca, cb):
+                    emb = concept_embeddings.get(test_concept)
+                    if emb is None or norm_f <= 1e-8:
+                        continue
+                    norm_t = np.linalg.norm(emb)
+                    if norm_t > 1e-8:
+                        max_sim = max(max_sim, float(np.dot(fav, emb) / (norm_f * norm_t)))
             if max_sim > 0.65:
                 sim_score = max_sim
-                reasons.append(f"Semantically close to favored topic ({max_sim:.2f})")
+                reasons.append(f"Semantically close to a concept you marked as useful ({max_sim:.2f})")
 
-        # 3. Combine scores
         personalized_score = (
             WEIGHT_ORIGINAL * orig_score
             + WEIGHT_PREFERENCE * pref_score
             + WEIGHT_SIMILARITY * sim_score
         )
-        personalized_score = round(float(np.clip(personalized_score, 0.0, 1.0)), 4)
-
-        reason_str = "; ".join(reasons) if reasons else "Aligned with research interests"
-
-        cand_copy = dict(cand)
-        cand_copy["original_rank"] = orig_idx + 1
-        cand_copy["personalized_score"] = personalized_score
-        cand_copy["personalization_reason"] = reason_str
+        cand_copy["personalized_score"] = round(float(np.clip(personalized_score, 0.0, 1.0)), 4)
+        cand_copy["personalization_reason"] = "; ".join(reasons) if reasons else "No feedback affects this pair."
         ranked_candidates.append(cand_copy)
 
-    # Sort by personalized_score descending
     ranked_candidates.sort(key=lambda x: x["personalized_score"], reverse=True)
-
-    # Assign personalized rank and calculate delta
     for p_idx, cand in enumerate(ranked_candidates):
         cand["personalized_rank"] = p_idx + 1
-        cand["rank_delta"] = cand["original_rank"] - cand["personalized_rank"]  # Positive = moved up
-
+        cand["rank_delta"] = cand["original_rank"] - cand["personalized_rank"]
     return ranked_candidates

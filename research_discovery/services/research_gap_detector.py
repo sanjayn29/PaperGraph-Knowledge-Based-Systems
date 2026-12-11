@@ -3,16 +3,20 @@ research_gap_detector.py
 ────────────────────────
 Research Gap Detection Engine for PaperGraph.
 
-Detects underexplored scientific relationships where concepts are semantically
-compatible, structurally significant, but weakly connected in the literature.
+Flags candidate pairs that look underexplored *within the uploaded corpus*:
+semantically related, structurally important, but weakly or not directly
+connected in these papers. A "corpus-level candidate gap" says nothing about
+whether the relationship has been studied elsewhere in the literature.
 
-Formula:
-ResearchGapScore =
-    0.30 * SemanticCompatibility
-  + 0.25 * TemporalEmergence
-  + 0.20 * StructuralOpportunity
-  + 0.15 * CrossDomainPotential
-  + 0.10 * NoveltyPotential
+ResearchGapScore (heuristic) = weighted average of the components that are
+actually available, base weights:
+    0.30 SemanticCompatibility   (requires embeddings)
+    0.25 TemporalEmergence       (requires ≥ 2 distinct publication years)
+    0.20 StructuralOpportunity   (requires both concepts in the graph)
+    0.15 CrossDomainPotential    (requires both domains confidently classified)
+    0.10 NoveltyPotential        (always available: 1 − co-occurrence/5)
+Missing components are left out and the weights renormalised; no placeholder
+values (e.g. 0.5) are substituted.
 """
 
 from __future__ import annotations
@@ -40,18 +44,16 @@ def compute_temporal_emergence(
     temporal_graph,
 ) -> float:
     """
-    Compute the temporal emergence score based on the recency and growth of concepts
-    in the temporal event stream. Returns a normalized float [0.0, 1.0].
+    Mean normalised recency of both concepts' events, in [0, 1]; None when
+    it cannot be measured (fewer than two distinct years or concept absent).
     """
     if temporal_graph is None or temporal_graph.is_empty():
-        return 0.5
+        return None
 
-    years = temporal_graph.year_range()
-    if years[0] is None:
-        return 0.5
-
-    min_yr, max_yr = years
-    year_span = max(1, max_yr - min_yr)
+    min_yr, max_yr = temporal_graph.year_range()
+    if min_yr is None or max_yr == min_yr:
+        return None  # one publication year: emergence cannot be measured
+    year_span = max_yr - min_yr
 
     # Find events for concept_a and concept_b
     events_a = [
@@ -66,7 +68,7 @@ def compute_temporal_emergence(
     ]
 
     if not events_a or not events_b:
-        return 0.4
+        return None
 
     # Calculate average normalized timestamp (higher if in recent years)
     avg_a = (np.mean(events_a) - min_yr) / year_span
@@ -86,7 +88,7 @@ def compute_structural_opportunity(
     or central, but share few or zero direct co-occurrences.
     """
     if not G.has_node(u) or not G.has_node(v):
-        return 0.5
+        return None
 
     deg_u = G.degree(u)
     deg_v = G.degree(v)
@@ -112,24 +114,46 @@ def compute_structural_opportunity(
     return round(float(np.clip(opportunity, 0.0, 1.0)), 4)
 
 
+GAP_WEIGHTS = {
+    "semantic": WEIGHT_SEMANTIC,
+    "temporal": WEIGHT_TEMPORAL,
+    "structural": WEIGHT_STRUCTURAL,
+    "cross_domain": WEIGHT_CROSS_DOMAIN,
+    "novelty": WEIGHT_NOVELTY,
+}
+
+
 def compute_research_gap_score(
-    semantic_compatibility: float,
-    temporal_emergence: float,
-    structural_opportunity: float,
-    cross_domain_potential: float,
-    novelty_potential: float,
-) -> float:
-    """
-    Calculate the unified Research Gap Score normalized to [0.0, 1.0].
-    """
-    score = (
-        WEIGHT_SEMANTIC * np.clip(semantic_compatibility, 0.0, 1.0)
-        + WEIGHT_TEMPORAL * np.clip(temporal_emergence, 0.0, 1.0)
-        + WEIGHT_STRUCTURAL * np.clip(structural_opportunity, 0.0, 1.0)
-        + WEIGHT_CROSS_DOMAIN * np.clip(cross_domain_potential, 0.0, 1.0)
-        + WEIGHT_NOVELTY * np.clip(novelty_potential, 0.0, 1.0)
-    )
+    semantic_compatibility: Optional[float],
+    temporal_emergence: Optional[float],
+    structural_opportunity: Optional[float],
+    cross_domain_potential: Optional[float],
+    novelty_potential: Optional[float],
+) -> Optional[float]:
+    """Weighted average over the available components (None if none available)."""
+    values = {
+        "semantic": semantic_compatibility,
+        "temporal": temporal_emergence,
+        "structural": structural_opportunity,
+        "cross_domain": cross_domain_potential,
+        "novelty": novelty_potential,
+    }
+    present = {k: float(np.clip(v, 0.0, 1.0)) for k, v in values.items() if v is not None}
+    if not present:
+        return None
+    total_w = sum(GAP_WEIGHTS[k] for k in present)
+    score = sum(GAP_WEIGHTS[k] * v for k, v in present.items()) / total_w
     return round(float(np.clip(score, 0.0, 1.0)), 4)
+
+
+def _similarity_phrase(score: Optional[float]) -> str:
+    if score is None:
+        return "an unmeasured semantic relationship (embeddings unavailable)"
+    if score >= 0.70:
+        return f"high semantic similarity ({score:.2f})"
+    if score >= 0.45:
+        return f"moderate semantic similarity ({score:.2f})"
+    return f"low semantic similarity ({score:.2f})"
 
 
 def _generate_explanation(
@@ -138,27 +162,30 @@ def _generate_explanation(
     dom_a: str,
     dom_b: str,
     existing_conn: int,
-    semantic_score: float,
+    semantic_score: Optional[float],
     gap_score: float,
 ) -> str:
-    """Generate a concise, human-interpretable rationale for the identified gap."""
-    if dom_a != dom_b and dom_a != "Unknown" and dom_b != "Unknown":
-        domain_str = f"an interdisciplinary bridge between {dom_a} and {dom_b}"
+    """Rationale built only from measured values, with graded wording."""
+    known = {"Unknown", "Uncertain", ""}
+    if dom_a != dom_b and dom_a not in known and dom_b not in known:
+        domain_str = f"They are classified (heuristically) into different domains: {dom_a} and {dom_b}."
+    elif dom_a == dom_b and dom_a not in known:
+        domain_str = f"Both are classified (heuristically) as {dom_a}."
     else:
-        domain_str = f"within {dom_a}"
+        domain_str = "Their domains could not be classified confidently."
 
     if existing_conn == 0:
-        conn_str = "no direct co-occurrence in the current corpus"
+        conn_str = "never co-occur in a single uploaded paper"
     elif existing_conn == 1:
-        conn_str = "only 1 shared paper in the corpus"
+        conn_str = "co-occur in only 1 uploaded paper"
     else:
-        conn_str = f"limited direct co-occurrence ({existing_conn} shared papers)"
+        conn_str = f"co-occur in {existing_conn} uploaded papers"
 
     return (
-        f"'{concept_a}' and '{concept_b}' exhibit high semantic compatibility ({semantic_score:.2f}) "
-        f"and represent {domain_str}, yet have {conn_str}. "
-        f"This is a candidate research gap within the uploaded corpus with a gap score of {gap_score:.2f}; "
-        "it is not a scientifically validated gap."
+        f"'{concept_a}' and '{concept_b}' show {_similarity_phrase(semantic_score)} and {conn_str}. "
+        f"{domain_str} Corpus-level candidate gap score {gap_score:.2f} (heuristic). "
+        "This reflects only the uploaded papers; it is not evidence that the relationship "
+        "is unexplored in the wider literature."
     )
 
 
@@ -170,6 +197,7 @@ def detect_research_gaps(
     papers: Optional[list[dict]] = None,
     min_gap_score: float = 0.50,
     top_k: int = 15,
+    domain_centroids: Optional[dict] = None,
 ) -> list[dict]:
     """
     Detect, score, and rank research gaps from candidate concept pairs.
@@ -187,8 +215,9 @@ def detect_research_gaps(
         if not ca or not cb:
             continue
 
-        # 1. Semantic compatibility
-        semantic_sim = float(cand.get("semantic_similarity", 0.5))
+        # 1. Semantic compatibility (None when embeddings are unavailable)
+        raw_sem = cand.get("semantic_similarity")
+        semantic_sim = None if raw_sem is None else float(raw_sem)
 
         # 2. Temporal emergence
         temporal_score = compute_temporal_emergence(ca, cb, temporal_graph)
@@ -197,9 +226,13 @@ def detect_research_gaps(
         structural_score = compute_structural_opportunity(ca, cb, G)
 
         # 4. Cross-domain potential
-        dom_a = concept_domains.get(ca, {}).get("domain", "Unknown")
-        dom_b = concept_domains.get(cb, {}).get("domain", "Unknown")
-        cross_domain_pot = get_domain_distance(dom_a, dom_b)
+        dom_a = concept_domains.get(ca, {}).get("domain", "Uncertain")
+        dom_b = concept_domains.get(cb, {}).get("domain", "Uncertain")
+        unknown = {"Unknown", "Uncertain", ""}
+        cross_domain_pot = (
+            None if dom_a in unknown or dom_b in unknown
+            else get_domain_distance(dom_a, dom_b, domain_centroids)
+        )
 
         # 5. Novelty potential (inversely related to direct co-occurrence weight)
         existing_conn = 0
@@ -215,7 +248,7 @@ def detect_research_gaps(
             novelty_potential=novelty_score,
         )
 
-        if gap_score >= min_gap_score:
+        if gap_score is not None and gap_score >= min_gap_score:
             # Find supporting papers mentioning either or both
             supporting_papers = []
             if papers:
@@ -242,11 +275,17 @@ def detect_research_gaps(
                 "domain_a": dom_a,
                 "domain_b": dom_b,
                 "gap_score": gap_score,
-                "semantic_score": round(semantic_sim, 4),
-                "temporal_score": round(temporal_score, 4),
-                "structural_score": round(structural_score, 4),
-                "cross_domain_score": round(cross_domain_pot, 4),
-                "novelty_score": round(novelty_score, 4),
+                "score_type": "heuristic",
+                "scope": "corpus",
+                "components_used": [k for k, v in (
+                    ("semantic", semantic_sim), ("temporal", temporal_score),
+                    ("structural", structural_score), ("cross_domain", cross_domain_pot),
+                    ("novelty", novelty_score)) if v is not None],
+                "semantic_score": _r(semantic_sim),
+                "temporal_score": _r(temporal_score),
+                "structural_score": _r(structural_score),
+                "cross_domain_score": _r(cross_domain_pot),
+                "novelty_score": _r(novelty_score),
                 "existing_connections": existing_conn,
                 "supporting_papers": supporting_papers[:5],
                 "explanation": explanation,
@@ -255,3 +294,7 @@ def detect_research_gaps(
 
     gaps.sort(key=lambda x: x["gap_score"], reverse=True)
     return gaps[:top_k]
+
+
+def _r(value: Optional[float]) -> Optional[float]:
+    return None if value is None else round(float(value), 4)

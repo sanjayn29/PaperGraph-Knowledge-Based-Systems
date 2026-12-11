@@ -2,6 +2,7 @@ import { Menu, Moon, Sun } from 'lucide-react'
 import { Suspense, useEffect, useState } from 'react'
 import { Outlet, useLocation, useMatch } from 'react-router-dom'
 import { PageSkeleton } from '../components/common'
+import { ErrorBoundary } from '../components/common/ErrorBoundary'
 import { Sidebar } from '../components/layout/Sidebar'
 import { useTheme } from '../context/ThemeContext'
 import { useLocalStorage } from '../hooks/useLocalStorage'
@@ -64,9 +65,11 @@ export function AppLayout() {
           </button>
         </header>
         <main id="main" className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-          <Suspense fallback={<PageSkeleton />}>
-            <Outlet />
-          </Suspense>
+          <ErrorBoundary resetKey={location.pathname}>
+            <Suspense fallback={<PageSkeleton />}>
+              <Outlet />
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
     </div>

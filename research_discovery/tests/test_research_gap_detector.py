@@ -45,7 +45,7 @@ def test_compute_research_gap_score():
 
 def test_compute_temporal_emergence_uses_temporal_graph_api():
     empty_graph = TemporalGraph()
-    assert compute_temporal_emergence("A", "B", empty_graph) == 0.5
+    assert compute_temporal_emergence("A", "B", empty_graph) is None
 
     temporal_graph = TemporalGraph()
     temporal_graph.add_event(
@@ -101,3 +101,29 @@ def test_detect_research_gaps():
     assert "gap_score" in top_gap
     assert "explanation" in top_gap
     assert top_gap["concept_a"] == "GNN"
+
+
+def test_single_year_corpus_has_no_temporal_component():
+    tg = TemporalGraph()
+    tg.add_event(TemporalEvent("A", "B", "p1", 2024, np.zeros(384)))
+    tg.sort()
+    assert compute_temporal_emergence("A", "B", tg) is None
+
+
+def test_gap_score_renormalises_over_available_components():
+    only_novelty = compute_research_gap_score(None, None, None, None, 0.8)
+    assert only_novelty == 0.8
+    assert compute_research_gap_score(None, None, None, None, None) is None
+
+
+def test_explanation_wording_follows_the_score():
+    G = nx.Graph()
+    G.add_nodes_from(["A", "B"])
+    gaps = detect_research_gaps(
+        candidates=[{"concept_a": "A", "concept_b": "B", "semantic_similarity": 0.2}],
+        G=G, min_gap_score=0.0,
+    )
+    text = gaps[0]["explanation"]
+    assert "low semantic similarity" in text and "high semantic" not in text
+    assert gaps[0]["scope"] == "corpus"
+    assert "temporal" not in gaps[0]["components_used"]

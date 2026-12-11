@@ -3,25 +3,28 @@ analysis_pipeline.py
 ─────────────────────
 Orchestrates the full PaperGraph analysis pipeline end-to-end.
 
-Pipeline stages (SE-TGN upgrade):
-  1.  PDF extraction              (pdf_processor)
-  2.  Concept extraction          (concept_extractor)
-  3.  Embeddings                  (embeddings)
-  4.  Knowledge graph             (graph_builder)
-  5.  Temporal event graph        (temporal_graph)   ← NEW
-  6.  SE-TGN training             (se_tgn)           ← NEW
-  7.  Future link prediction      (se_tgn)           ← NEW
-  8.  GCN baseline (optional)     (gnn_model)
-  9.  Candidate ranking           (graph_analyzer)   ← SE-TGN score now primary
-  10. LLM CREF evaluation         (llm_service)
-  11. LLM GIC insight generation  (llm_service)
-  12. Evaluation metrics           (evaluator)        ← NEW
-  13. History save                 (history_service)
+Stages
+  1.  PDF extraction                    (pdf_processor)
+  2.  Concept extraction                (concept_extractor)
+  3.  Embeddings                        (embeddings)
+  4.  Knowledge graph                   (graph_builder)
+  5.  Temporal event graph              (temporal_graph)
+  6.  SE-TGN training + chronological validation gate   (se_tgn)
+  7.  GCN training + held-out-edge validation gate      (gnn_model)
+  8.  Candidate ranking                 (graph_analyzer + scoring)
+  9.  Domains → research gaps → provenance → cross-domain (in that order,
+      so cross-domain analysis uses real gap and provenance data)
+  10. LLM CREF + GIC (optional, validated against the corpus)
+  11. Chronological evaluation (leakage-free; see _run_evaluation)
+  12. History save
+
+Learned scores enter the ranking only when the corresponding model passed
+validation; the scoring configuration actually used is stored with the
+result (``result["scoring"]``). Every stage records its real outcome in
+``result["stage_status"]`` so the UI never implies a stage ran when it did not.
 
 The pipeline communicates progress via an optional callback:
     progress_callback(step: int, total: int, message: str)
-
-Returns a complete result dict suitable for display and history storage.
 """
 
 from __future__ import annotations
@@ -35,20 +38,28 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _TOTAL_STEPS = 9  # visible steps shown in the UI progress bar
+SCHEMA_VERSION = 2
+RANDOM_SEED = 42
 
 
-def _distribution(values) -> dict[str, float]:
-    """Return descriptive statistics for diagnostic score collections."""
-    array = np.asarray(list(values), dtype=float)
+def _distribution(values) -> dict[str, Optional[float]]:
+    """Descriptive statistics for diagnostic score collections (None when empty)."""
+    array = np.asarray([v for v in values if v is not None], dtype=float)
     if array.size == 0:
-        return {key: 0.0 for key in ("min", "max", "mean", "median", "std")}
+        return {key: None for key in ("min", "max", "mean", "median", "std")} | {"n": 0}
     return {
         "min": round(float(array.min()), 6),
         "max": round(float(array.max()), 6),
         "mean": round(float(array.mean()), 6),
         "median": round(float(np.median(array)), 6),
         "std": round(float(array.std()), 6),
+        "n": int(array.size),
     }
+
+
+def _stage(result: dict, name: str, status: str, detail: str = "") -> None:
+    """Record a stage outcome: completed | skipped | not_validated | failed."""
+    result["stage_status"][name] = {"status": status, "detail": detail}
 
 
 def run_pipeline(
@@ -59,22 +70,15 @@ def run_pipeline(
     year_overrides: Optional[dict[str, int]] = None,
 ) -> dict:
     """
-    Run the full SE-TGN-enhanced analysis pipeline.
+    Run the full analysis pipeline.
 
     Parameters
     ----------
     uploaded_files    : list of file-like objects exposing .name and .read()
     progress_callback : optional fn(step, total, message) for UI progress
     top_candidates    : number of top candidates to send to CREF/GIC
-    save_history      : whether to persist result to data/history/
-    year_overrides    : optional {filename → int year} for manual year correction
-
-    Returns
-    -------
-    dict with keys:
-        success, error, paper_count, papers, concept_count, relationship_count,
-        graph_summary, temporal_summary, analysis_mode, candidates, final_result,
-        llm_available, evaluation, warnings, analysis_id, created_at
+    save_history      : whether to persist the result to data/history/
+    year_overrides    : optional {filename → int year} for user-corrected years
     """
 
     def _progress(step: int, msg: str) -> None:
@@ -87,356 +91,331 @@ def run_pipeline(
     result: dict = {
         "success": False,
         "error": None,
+        "schema_version": SCHEMA_VERSION,
         "paper_count": 0,
         "papers": [],
         "concept_count": 0,
         "relationship_count": 0,
         "graph_summary": {},
         "temporal_summary": {},
-        "analysis_mode": "Lightweight Graph Analysis",
+        "analysis_mode": "Graph + semantic heuristic ranking",
+        "scoring": {},
+        "model_status": {},
         "candidates": [],
+        "excluded_pairs": {},
         "final_result": {},
         "llm_available": False,
+        "llm_used": False,
         "evaluation": {},
+        "stage_status": {},
         "warnings": [],
+        "diagnostics": {},
         "analysis_id": None,
         "created_at": datetime.now().isoformat(),
     }
 
     try:
-        # ── Step 1: PDF Extraction ─────────────────────────────────
+        # ── 1. PDF extraction ─────────────────────────────────────
         _progress(1, "📄 Extracting text from PDFs…")
-
         from services.pdf_processor import process_pdfs
 
         papers, pdf_warnings = process_pdfs(uploaded_files, year_overrides=year_overrides)
         result["warnings"].extend(pdf_warnings)
-
         if not papers:
+            _stage(result, "pdf_extraction", "failed", "No readable PDFs.")
             result["error"] = (
                 "No readable PDFs found. Please upload valid research papers "
                 "and ensure they contain extractable text (not scanned images)."
             )
             return result
-
+        _stage(result, "pdf_extraction", "completed", f"{len(papers)} papers")
         if len(papers) < 2:
             result["warnings"].append(
                 "⚠️ Only 1 readable PDF found. The graph needs at least 2 papers "
                 "for co-occurrence analysis. Results will be limited."
             )
-
         result["paper_count"] = len(papers)
         result["papers"] = papers
 
-        # ── Step 2: Concept Extraction ────────────────────────────
+        # ── 2. Concept extraction ─────────────────────────────────
         _progress(2, "🔍 Extracting research concepts…")
-
         from services.concept_extractor import extract_all_concepts
 
         papers, concept_to_paper_ids = extract_all_concepts(papers, min_paper_freq=1, top_n=80)
         result["papers"] = papers
         result["concept_count"] = len(concept_to_paper_ids)
-
         if result["concept_count"] < 2:
+            _stage(result, "concept_extraction", "failed", "Fewer than 2 concepts.")
             result["error"] = (
                 "Could not extract enough concepts from the uploaded papers. "
                 "Please upload papers with richer text content."
             )
             return result
+        _stage(result, "concept_extraction", "completed", f"{result['concept_count']} concepts")
 
-        # ── Step 3: Embeddings ────────────────────────────────────
+        # ── 3. Embeddings ─────────────────────────────────────────
         _progress(3, "🧠 Computing semantic embeddings…")
-
         from services.embeddings import embed_concepts, is_available as emb_available
 
         all_concepts = list(concept_to_paper_ids.keys())
         concept_embeddings = embed_concepts(all_concepts) if emb_available() else {}
-
-        if not concept_embeddings:
+        if concept_embeddings:
+            _stage(result, "embeddings", "completed", f"{len(concept_embeddings)} concepts embedded")
+        else:
+            _stage(result, "embeddings", "skipped", "Embedding model unavailable.")
             result["warnings"].append(
                 "ℹ️ Semantic embeddings unavailable (sentence-transformers not installed "
-                "or model failed to load). Semantic similarity will be 0 for all pairs."
+                "or model failed to load). Semantic similarity is excluded from the ranking."
             )
 
-        # ── Step 4: Knowledge Graph ───────────────────────────────
+        # ── 4. Knowledge graph ────────────────────────────────────
         _progress(4, "🕸️ Building knowledge graph…")
-
         from services.graph_builder import build_graph, graph_summary, paper_graph_contribution_stats
 
         G = build_graph(papers)
         result["relationship_count"] = G.number_of_edges()
         result["graph_summary"] = graph_summary(G)
-        result.setdefault("diagnostics", {})["paper_graph_contributions"] = paper_graph_contribution_stats(papers)
-
+        result["diagnostics"]["paper_graph_contributions"] = paper_graph_contribution_stats(papers)
         if G.number_of_nodes() < 2:
+            _stage(result, "knowledge_graph", "failed", "Fewer than 2 nodes.")
             result["error"] = (
                 "The knowledge graph has too few nodes to analyze. "
                 "Please upload papers with more diverse content."
             )
             return result
+        _stage(result, "knowledge_graph", "completed",
+               f"{G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
 
-        # ── Step 5: Temporal Event Graph ──────────────────────────
+        # ── 5. Temporal event graph ───────────────────────────────
         _progress(5, "⏱️ Building temporal concept event graph…")
-
         from services.temporal_graph import build_temporal_events
 
         temporal_graph, tg_warnings = build_temporal_events(papers, concept_embeddings)
         result["warnings"].extend(tg_warnings)
         result["temporal_summary"] = temporal_graph.summary()
+        _stage(result, "temporal_graph", "completed", f"{len(temporal_graph)} events")
 
-        # ── Step 6 & 7: SE-TGN Training + Link Prediction ─────────
-        _progress(6, "🧬 Training SE-TGN temporal model…")
+        # ── 6. SE-TGN with validation gate ────────────────────────
+        _progress(6, "🧬 Training and validating SE-TGN…")
+        from services.se_tgn import validate_and_score_setgn
 
-        from services.se_tgn import compute_setgn_score_diagnostics, setgn_status_label, SETGN_AVAILABLE
-
-        setgn_scores = None
-        prediction_time = None
-
-        if SETGN_AVAILABLE:
-            _, y_max = temporal_graph.year_range()
-            if y_max:
-                prediction_time = y_max + 1
-
-            discovery_setgn_diagnostics = compute_setgn_score_diagnostics(
-                temporal_graph,
-                concept_embeddings,
-            )
-            setgn_scores = (
-                discovery_setgn_diagnostics["scores"]
-                if discovery_setgn_diagnostics else None
-            )
-            result.setdefault("diagnostics", {})["discovery_se_tgn"] = {
-                "logit_distribution": _distribution(
-                    (discovery_setgn_diagnostics or {}).get("logits", {}).values()
-                ),
-                "score_distribution": _distribution(
-                    (discovery_setgn_diagnostics or {}).get("scores", {}).values()
-                ),
-            }
-
-            if setgn_scores is None:
-                n_events = len(temporal_graph)
-                result["warnings"].append(
-                    f"ℹ️ {setgn_status_label(n_events)} — "
-                    "Falling back to graph-only scoring."
-                )
-        else:
+        setgn_run = validate_and_score_setgn(temporal_graph, concept_embeddings, seed=RANDOM_SEED)
+        setgn_status = setgn_run["status"]
+        setgn_scores = setgn_run["scores"]
+        result["model_status"]["setgn"] = setgn_status
+        result["diagnostics"]["discovery_se_tgn"] = {
+            "logit_distribution": _distribution((setgn_run.get("logits") or {}).values()),
+            "score_distribution": _distribution((setgn_scores or {}).values()),
+        }
+        if setgn_status["validated"]:
+            _stage(result, "se_tgn", "completed", setgn_status["reason"])
+        elif setgn_status.get("trained"):
+            _stage(result, "se_tgn", "not_validated", setgn_status["reason"])
             result["warnings"].append(
-                "ℹ️ SE-TGN inactive (PyTorch not installed). "
-                "Install with: pip install torch. Falling back to graph + semantic scoring."
+                f"ℹ️ SE-TGN was trained but not used for ranking: {setgn_status['reason']}"
             )
-
-        # ── Step 8: GCN Baseline (optional) ──────────────────────
-        from services.gnn_model import GNN_AVAILABLE, compute_gnn_scores, gnn_status_label
-
-        gnn_scores = None
-        if GNN_AVAILABLE:
-            # Run independently for comparison; its scores never enter SE-TGN.
-            gnn_scores = compute_gnn_scores(G, concept_embeddings if concept_embeddings else None)
-
-        # Determine analysis mode label
-        if setgn_scores is not None:
-            analysis_mode = "SE-TGN Temporal Analysis (ranking potential future links)"
-        elif gnn_scores is not None:
-            analysis_mode = gnn_status_label(G)
         else:
-            analysis_mode = "Lightweight Graph Analysis"
-        result["analysis_mode"] = analysis_mode
+            _stage(result, "se_tgn", "skipped", setgn_status["reason"])
+            result["warnings"].append(f"ℹ️ SE-TGN skipped: {setgn_status['reason']}")
 
-        # ── Step 9: Candidate Ranking ─────────────────────────────
+        # ── 7. GCN with validation gate ───────────────────────────
+        from services.gnn_model import validate_and_score_gcn
+
+        gcn_run = validate_and_score_gcn(G, concept_embeddings or None, seed=RANDOM_SEED)
+        gcn_status = gcn_run["status"]
+        gnn_scores = gcn_run["scores"]
+        result["model_status"]["gcn"] = gcn_status
+        if gcn_status["validated"]:
+            _stage(result, "gcn", "completed", gcn_status["reason"])
+        elif gcn_status.get("trained"):
+            _stage(result, "gcn", "not_validated", gcn_status["reason"])
+        else:
+            _stage(result, "gcn", "skipped", gcn_status["reason"])
+
+        # ── 8. Candidate ranking ──────────────────────────────────
         _progress(7, "📊 Ranking candidate concept connections…")
-
-        from services.graph_analyzer import rank_candidates, get_candidate_context
+        from services.graph_analyzer import rank_candidates_with_scoring, get_candidate_context
 
         dynamic_threshold = max(3, int(len(papers) * 0.6))
-
-        candidates = rank_candidates(
-            G=G,
-            concept_embeddings=concept_embeddings,
-            gnn_scores=gnn_scores,
-            setgn_scores=setgn_scores,
-            prediction_time=prediction_time,
-            top_k=20,
-            exclude_strong_edges=True,
-            strong_edge_threshold=dynamic_threshold,
+        prediction_time = setgn_status.get("query_time")
+        rank_kwargs = dict(
+            G=G, concept_embeddings=concept_embeddings, gnn_scores=gnn_scores,
+            setgn_scores=setgn_scores, prediction_time=prediction_time, top_k=20,
+            model_status=result["model_status"],
         )
-
-        # Fallback: retry without strong-edge exclusion if no candidates found
+        candidates, scoring, excluded = rank_candidates_with_scoring(
+            exclude_strong_edges=True, strong_edge_threshold=dynamic_threshold, **rank_kwargs,
+        )
+        excluded["strong_edge_threshold"] = dynamic_threshold
         if not candidates:
-            logger.info(
-                "No candidates after strong-edge exclusion (threshold=%d). "
-                "Retrying without filter.",
-                dynamic_threshold,
+            logger.info("No candidates after strong-edge exclusion (threshold=%d); retrying.",
+                        dynamic_threshold)
+            candidates, scoring, excluded = rank_candidates_with_scoring(
+                exclude_strong_edges=False, **rank_kwargs,
             )
-            candidates = rank_candidates(
-                G=G,
-                concept_embeddings=concept_embeddings,
-                gnn_scores=gnn_scores,
-                setgn_scores=setgn_scores,
-                prediction_time=prediction_time,
-                top_k=20,
-                exclude_strong_edges=False,
-            )
-
+            excluded["strong_edge_threshold"] = None
+        result["scoring"] = scoring
+        result["excluded_pairs"] = excluded
         if not candidates:
+            _stage(result, "ranking", "failed", "No candidate pairs.")
             result["error"] = (
                 "No candidate concept pairs could be generated. "
                 "Check that your PDFs contain extractable text and discuss distinct research concepts."
             )
             return result
+        _stage(result, "ranking", "completed", scoring["formula"])
+        learned = [n for n in ("setgn", "gcn") if n in scoring["weights"]]
+        result["analysis_mode"] = (
+            "Graph + semantic ranking with validated "
+            + " and ".join({"setgn": "SE-TGN", "gcn": "GCN"}[n] for n in learned)
+            if learned else "Graph + semantic heuristic ranking"
+        )
 
-        # ── Step 9a: Scientific Domain Classification ─────────────
-        from services.domain_analyzer import classify_all_concepts, extract_cross_domain_discoveries
-        concept_domains = classify_all_concepts(all_concepts, concept_embeddings)
+        # ── 9a. Domain classification ─────────────────────────────
+        from services.domain_analyzer import (
+            classify_all_concepts, domain_centroids, extract_cross_domain_discoveries,
+        )
+
+        centroids = domain_centroids(concept_embeddings) if concept_embeddings else {}
+        concept_domains = classify_all_concepts(all_concepts, concept_embeddings, centroids=centroids)
         result["concept_domains"] = concept_domains
+        _stage(result, "domains", "completed",
+               "keywords + embedding centroids" if centroids else "keywords only")
 
-        # ── Step 9b: Research Gap Detection ──────────────────────
+        # ── 9b. Research gaps (corpus-level) ──────────────────────
         from services.research_gap_detector import detect_research_gaps
+
         research_gaps = detect_research_gaps(
-            candidates=candidates,
-            G=G,
-            temporal_graph=temporal_graph,
-            concept_domains=concept_domains,
-            papers=papers,
-            min_gap_score=0.45,
-            top_k=15,
+            candidates=candidates, G=G, temporal_graph=temporal_graph,
+            concept_domains=concept_domains, papers=papers,
+            min_gap_score=0.45, top_k=15, domain_centroids=centroids or None,
         )
         result["research_gaps"] = research_gaps
+        _stage(result, "research_gaps", "completed", f"{len(research_gaps)} corpus-level gaps")
 
-        # ── Step 9c: Cross-Domain Discoveries ────────────────────
-        cross_domain_discoveries = extract_cross_domain_discoveries(
-            candidates=candidates,
-            concept_domains=concept_domains,
-            min_cross_domain_score=0.40,
-            top_k=12,
-        )
-        result["cross_domain_discoveries"] = cross_domain_discoveries
-
-        # ── Step 9d: Evidence & Provenance Compilation ───────────
+        # ── 9c. Provenance ────────────────────────────────────────
         from services.provenance import compile_all_provenance
+
         provenance_map = compile_all_provenance(
-            candidates=candidates,
-            G=G,
-            papers=papers,
-            temporal_graph=temporal_graph,
-            research_gaps=research_gaps,
+            candidates=candidates, G=G, papers=papers,
+            temporal_graph=temporal_graph, research_gaps=research_gaps,
         )
         result["provenance"] = provenance_map
+        _stage(result, "provenance", "completed", f"{len(provenance_map)} records")
 
-        # ── Step 9e: Human-in-the-Loop Personalized Ranking ───────
-        from services.user_feedback import compute_personalized_rankings
-        personalized_candidates = compute_personalized_rankings(
-            candidates=candidates,
-            concept_domains=concept_domains,
-            concept_embeddings=concept_embeddings,
-            context_id=result["created_at"],
-        )
-        result["personalized_candidates"] = personalized_candidates
-
-        # Enrich candidates into unified discovery format
-        gap_score_lookup = {
-            f"{g['concept_a']} + {g['concept_b']}": g for g in research_gaps
-        }
+        # ── 9d. Enrich candidates with the evidence computed above ─
+        gap_lookup = {(g["concept_a"], g["concept_b"]): g for g in research_gaps}
         for idx, cand in enumerate(candidates, 1):
-            cand["rank"] = cand.get("rank", idx)
-            cand_id = f"cand_{cand['rank']:03d}"
-            cand["candidate_id"] = cand_id
+            cand["rank"] = idx
+            cand["candidate_id"] = f"cand_{idx:03d}"
             ca, cb = cand["concept_a"], cand["concept_b"]
-            cand_key = f"{ca} + {cb}"
-
             cand["base_scores"] = {
-                "setgn": cand.get("setgn_score"),
-                "graph": cand.get("graph_score", 0.0),
-                "semantic": cand.get("semantic_similarity", 0.0),
+                "graph": cand.get("graph_score"),
+                "semantic": cand.get("semantic_similarity"),
+                "setgn": cand.get("setgn_score") if cand.get("setgn_active") else None,
             }
-
-            matched_gap = gap_score_lookup.get(cand_key) or gap_score_lookup.get(f"{cb} + {ca}")
-            if matched_gap:
-                cand["research_gap"] = {
-                    "score": matched_gap.get("gap_score", 0.0),
-                    "status": matched_gap.get("status", "candidate_gap"),
-                    "explanation": matched_gap.get("explanation", ""),
-                }
-            else:
-                cand["research_gap"] = {"score": 0.50, "status": "standard", "explanation": ""}
-
+            gap = gap_lookup.get((ca, cb)) or gap_lookup.get((cb, ca))
+            cand["research_gap"] = (
+                {"detected": True, "score": gap.get("gap_score"), "status": gap.get("status"),
+                 "explanation": gap.get("explanation", ""), "scope": "corpus"}
+                if gap else
+                {"detected": False, "score": None, "status": "not_detected",
+                 "explanation": "", "scope": "corpus"}
+            )
             cand["cross_domain"] = {
-                "domain_a": concept_domains.get(ca, {}).get("domain", "General"),
-                "domain_b": concept_domains.get(cb, {}).get("domain", "General"),
+                "domain_a": concept_domains.get(ca, {}).get("domain", "Uncertain"),
+                "domain_b": concept_domains.get(cb, {}).get("domain", "Uncertain"),
             }
-
-            cand["evidence"] = provenance_map.get(cand_key, {})
-
+            cand["evidence"] = provenance_map.get(f"{ca} + {cb}", {})
         result["candidates"] = candidates
 
-        # ── Step 10 & 11: LLM CREF + GIC ─────────────────────────
-        _progress(8, "🤖 Running LLM evaluation (CREF + GIC)…")
+        # ── 9e. Cross-domain (needs gaps + provenance) ────────────
+        result["cross_domain_discoveries"] = extract_cross_domain_discoveries(
+            candidates=candidates, concept_domains=concept_domains,
+            min_cross_domain_score=0.40, top_k=12, centroids=centroids or None,
+        )
+        _stage(result, "cross_domain", "completed",
+               f"{len(result['cross_domain_discoveries'])} pairs")
 
+        # ── 9f. Personalised view (not persisted) ─────────────────
+        from services.user_feedback import compute_personalized_rankings
+
+        result["personalized_candidates"] = compute_personalized_rankings(
+            candidates=candidates, concept_domains=concept_domains,
+            concept_embeddings=concept_embeddings, context_id=result["created_at"],
+        )
+
+        # ── 10. LLM CREF + GIC ────────────────────────────────────
+        _progress(8, "🤖 Running LLM evaluation (CREF + GIC)…")
         from services.llm_service import LLMService, llm_status_label
 
         llm = LLMService()
         result["llm_available"] = llm.is_available
+        llm_errors: list[str] = []
+        final_result: Optional[dict] = None
 
         if not llm.is_available:
+            _stage(result, "llm", "skipped", llm_status_label(llm))
             result["warnings"].append(
                 f"ℹ️ {llm_status_label(llm)} — LLM evaluation (CREF) and insight "
-                "generation (GIC) stages are skipped. Set GEMINI_API_KEY in your .env "
-                "file to enable them."
+                "generation (GIC) are skipped. Set GEMINI_API_KEY in your .env to enable them."
             )
-
-        top_candidates_list = candidates[:top_candidates]
-        evaluations: list[dict] = []
-
-        for candidate in top_candidates_list:
-            if not llm.is_available:
-                break
-            context = get_candidate_context(candidate, G, papers)
-            evaluation = llm.evaluate_candidate(candidate, context, papers)
-            if evaluation:
+        else:
+            evaluations: list[dict] = []
+            for candidate in candidates[:top_candidates]:
+                context = get_candidate_context(candidate, G, papers)
+                evaluation = llm.evaluate_candidate(candidate, context, papers)
+                if evaluation is None:
+                    llm_errors.append(llm.last_error or "CREF failed")
+                    continue
                 evaluations.append({**candidate, **evaluation})
 
-        # Select best candidate (highest CREF total or highest graph score)
-        if evaluations:
-            best_candidate_with_eval = max(
-                evaluations,
-                key=lambda x: x.get("novelty", 0) + x.get("impact", 0)
-                + x.get("plausibility", 0) + x.get("interdisciplinarity", 0),
-            )
-            context = get_candidate_context(best_candidate_with_eval, G, papers)
-            insight = llm.generate_insight(
-                best_candidate_with_eval,
-                best_candidate_with_eval,
-                context,
-                papers,
-            )
-            final_result = {**best_candidate_with_eval, **(insight or {})}
-        else:
-            best_candidate = candidates[0]
-            final_result = _build_fallback_result(best_candidate, G, papers)
+            if evaluations:
+                best = max(evaluations, key=lambda x: (
+                    sum(x[k] for k in ("novelty", "impact", "plausibility", "interdisciplinarity")),
+                    x.get("candidate_score", 0.0),
+                ))
+                context = get_candidate_context(best, G, papers)
+                insight = llm.generate_insight(best, best, context, papers)
+                if insight is None:
+                    llm_errors.append(llm.last_error or "GIC failed")
+                    final_result = {**best, **_build_fallback_result(best, G, papers, insight_only=True)}
+                    final_result["source"] = "gemini_cref+template"
+                else:
+                    final_result = {**best, **insight}
+                    final_result["source"] = "gemini"
+                result["llm_used"] = True
+                _stage(result, "llm", "completed",
+                       f"{len(evaluations)} CREF evaluations"
+                       + (f"; {len(llm_errors)} rejected/failed" if llm_errors else ""))
+            else:
+                _stage(result, "llm", "failed", "; ".join(llm_errors) or "No valid LLM output.")
+            for err in llm_errors:
+                result["warnings"].append(f"⚠️ LLM output not used: {err}")
 
+        if final_result is None:
+            final_result = {**candidates[0], **_build_fallback_result(candidates[0], G, papers)}
         result["final_result"] = final_result
 
-        # ── Step 12: Evaluation Metrics ───────────────────────────
+        # ── 11. Evaluation ────────────────────────────────────────
         _progress(9, "📈 Computing evaluation metrics…")
-
-        evaluation_result = _run_evaluation(
+        result["evaluation"] = _run_evaluation(
             temporal_graph=temporal_graph,
-            candidates=candidates,
-            setgn_scores=setgn_scores,
-            gnn_scores=gnn_scores,
             concept_embeddings=concept_embeddings,
-            G=G,
+            scoring=scoring,
+            gcn_validated=bool(gcn_status.get("validated")),
         )
-        result["evaluation"] = evaluation_result
+        _stage(result, "evaluation",
+               "completed" if result["evaluation"].get("sufficient_data") else "skipped",
+               result["evaluation"].get("message", ""))
 
         result["success"] = True
 
-        # ── Step 13: History Save ─────────────────────────────────
+        # ── 12. History ───────────────────────────────────────────
         if save_history:
             from services.history_service import save_analysis
 
-            analysis_id = save_analysis(result)
-            result["analysis_id"] = analysis_id
+            result["analysis_id"] = save_analysis(result)
 
     except Exception as exc:
         logger.exception("Unexpected pipeline error: %s", exc)
@@ -448,270 +427,264 @@ def run_pipeline(
     return result
 
 
+# ─────────────────────────────────────────────────────────────
+# Chronological, leakage-free evaluation
+# ─────────────────────────────────────────────────────────────
+
+def _history_graph(events, vocabulary: list[str]):
+    """Weighted co-occurrence graph from events (restricted to the vocabulary)."""
+    import networkx as nx
+
+    vocab = set(vocabulary)
+    graph = nx.Graph()
+    graph.add_nodes_from(vocabulary, frequency=0)
+    papers_per_concept: dict[str, set] = {c: set() for c in vocabulary}
+    for e in events:
+        a, b = e.pair
+        if a not in vocab or b not in vocab:
+            continue
+        papers_per_concept[a].add(e.paper_id)
+        papers_per_concept[b].add(e.paper_id)
+        if graph.has_edge(a, b):
+            graph[a][b]["weight"] += 1
+        else:
+            graph.add_edge(a, b, weight=1)
+    for c, ids in papers_per_concept.items():
+        graph.nodes[c]["frequency"] = max(1, len(ids))
+    return graph
+
+
 def _run_evaluation(
     temporal_graph,
-    candidates: list[dict],
-    setgn_scores: Optional[dict],
-    gnn_scores: Optional[dict],
     concept_embeddings: dict,
-    G,
+    scoring: Optional[dict] = None,
+    gcn_validated: bool = False,
 ) -> dict:
     """
-    Run temporal split evaluation if enough data exists.
-    Returns an evaluation dict (may contain 'sufficient_data': False).
+    Chronological new-link evaluation.
+
+    * Split by publication year into train / validation / test (≥4 years).
+    * Vocabulary = concepts appearing in the training period only.
+    * Candidate universe = vocabulary pairs never observed before the test
+      period (train or validation). Positives: pairs that first co-occur in
+      the test period. Negatives: the rest of the universe.
+    * Every model and baseline is fitted on pre-test data only and scored on
+      exactly the same pairs and labels.
     """
     try:
         from services.evaluator import (
-            SKLEARN_AVAILABLE,
-            run_baseline_comparison,
-            all_concept_pairs,
-            run_evaluation_variant,
-            semantic_similarity_scores,
+            SKLEARN_AVAILABLE, all_concept_pairs, common_neighbour_scores,
+            run_baseline_comparison, run_evaluation_variant, semantic_similarity_scores,
         )
         from services.graph_analyzer import compute_centralities, _graph_score_for_pair
+        from services.scoring import combine
 
         if not SKLEARN_AVAILABLE:
-            return {
-                "sufficient_data": False,
-                "message": "scikit-learn not installed — pip install scikit-learn",
-                "sklearn_available": False,
-            }
+            return {"sufficient_data": False, "sklearn_available": False,
+                    "message": "scikit-learn not installed — pip install scikit-learn"}
 
-        # Use temporal split for evaluation
         train_events, val_events, test_events = temporal_graph.temporal_split()
-
         if not test_events:
             return {
-                "sufficient_data": False,
-                "message": (
-                    "Insufficient temporal data for formal evaluation. "
-                    "Upload papers spanning at least 4 distinct publication years."
-                ),
-                "sklearn_available": True,
+                "sufficient_data": False, "sklearn_available": True,
+                "message": ("Insufficient temporal data for formal evaluation. "
+                            "Upload papers spanning at least 4 distinct publication years."),
             }
 
-        # Test positives = pairs that co-occur in test-set papers
-        test_positives = {e.pair for e in test_events}
+        vocabulary = sorted({c for e in train_events for c in e.pair})
+        vocab = set(vocabulary)
+        seen_before_test = {e.pair for e in train_events} | {e.pair for e in val_events}
+        all_pairs = [p for p in all_concept_pairs(vocabulary) if p not in seen_before_test]
+        test_pairs = {e.pair for e in test_events}
+        test_positives = {p for p in test_pairs if p[0] in vocab and p[1] in vocab
+                          and p not in seen_before_test}
+        n_test_pairs_new_concepts = sum(1 for p in test_pairs
+                                        if p[0] not in vocab or p[1] not in vocab)
+        test_start = min(e.timestamp for e in test_events)
 
-        # All concept pairs as evaluation universe
-        concepts = temporal_graph.unique_concepts()
-        all_pairs = all_concept_pairs(concepts)
-        test_negatives = set(all_pairs) - test_positives
+        history_events = list(train_events) + list(val_events)
+        history_graph = _history_graph(history_events, vocabulary)
 
-        # Recompute model scores from the chronological training prefix only.
-        from services.se_tgn import compute_setgn_score_diagnostics
-
-        evaluation_setgn_diagnostics = compute_setgn_score_diagnostics(
-            temporal_graph,
-            concept_embeddings,
-            training_events=train_events,
-            concept_names=concepts,
-        )
-        evaluation_setgn_scores = (
-            evaluation_setgn_diagnostics["scores"]
-            if evaluation_setgn_diagnostics else None
-        )
-
-        # Build evaluation graph state from training events only. The full graph
-        # remains unchanged for normal discovery and candidate generation.
-        import networkx as nx
-
-        evaluation_graph = nx.Graph()
-        evaluation_graph.add_nodes_from(concepts)
-        for event in train_events:
-            if evaluation_graph.has_edge(event.source_concept, event.target_concept):
-                evaluation_graph[event.source_concept][event.target_concept]["weight"] += 1
-            else:
-                evaluation_graph.add_edge(
-                    event.source_concept,
-                    event.target_concept,
-                    weight=1,
-                )
-
-        evaluation_gnn_scores = gnn_scores
-        if gnn_scores is not None:
-            from services.gnn_model import compute_gnn_scores
-
-            evaluation_gnn_scores = compute_gnn_scores(
-                evaluation_graph,
-                concept_embeddings if concept_embeddings else None,
-            )
-
-        # Build graph scores for all pairs
-        import numpy as np
-        centralities = compute_centralities(evaluation_graph)
-        edge_weights = [
-            evaluation_graph[u][v].get("weight", 1)
-            for u, v in evaluation_graph.edges()
-        ]
-        max_weight = max(edge_weights) if edge_weights else 1.0
-
-        graph_scores = {}
-        for c_a, c_b in all_pairs:
-            if evaluation_graph.has_node(c_a) and evaluation_graph.has_node(c_b):
-                gs = _graph_score_for_pair(
-                    c_a, c_b, evaluation_graph, centralities, max_weight
-                )
-            else:
-                gs = 0.0
-            graph_scores[(c_a, c_b)] = gs
-
+        centralities = compute_centralities(history_graph)
+        weights = [history_graph[u][v].get("weight", 1) for u, v in history_graph.edges()]
+        max_weight = max(weights) if weights else 1.0
+        graph_scores = {(a, b): _graph_score_for_pair(a, b, history_graph, centralities, max_weight)
+                        for a, b in all_pairs}
         semantic_scores = semantic_similarity_scores(all_pairs, concept_embeddings)
+        cn_scores = common_neighbour_scores(all_pairs, history_graph)
+
+        from services.se_tgn import score_setgn_for_evaluation
+
+        setgn_eval = score_setgn_for_evaluation(
+            train_events, val_events, vocabulary, all_pairs, float(test_start),
+            concept_embeddings, seed=RANDOM_SEED,
+        )
+        setgn_scores = setgn_eval["scores"] if setgn_eval else None
+
+        gnn_scores = None
+        if gcn_validated:
+            from services.gnn_model import validate_and_score_gcn
+
+            gnn_scores = validate_and_score_gcn(history_graph, concept_embeddings or None,
+                                                seed=RANDOM_SEED)["scores"]
+
+        combined_scores = None
+        if scoring and scoring.get("weights"):
+            signals = {"graph": graph_scores, "semantic": semantic_scores or {},
+                       "setgn": setgn_scores or {}, "gcn": gnn_scores or {}}
+            combined_scores = {
+                p: combine({k: signals[k].get(p) for k in signals}, scoring) for p in all_pairs
+            }
+
         baselines = run_baseline_comparison(
-            all_pairs=all_pairs,
-            test_positives=test_positives,
-            graph_scores=graph_scores,
-            gnn_scores=evaluation_gnn_scores,
-            setgn_scores=evaluation_setgn_scores,
-            semantic_scores=semantic_scores,
+            all_pairs=all_pairs, test_positives=test_positives, graph_scores=graph_scores,
+            gnn_scores=gnn_scores, setgn_scores=setgn_scores, semantic_scores=semantic_scores,
+            common_neighbours=cn_scores, combined_scores=combined_scores,
         )
 
-        ablation_results = {}
-        for variant in ("full", "graph_only", "semantic_only"):
+        ablations: dict = {}
+        for variant in ("se_tgn_only", "graph_only", "semantic_only"):
             try:
-                ablation_results[variant] = run_evaluation_variant(
-                    variant=variant,
-                    all_pairs=all_pairs,
-                    test_positives=test_positives,
-                    graph_scores=graph_scores,
-                    setgn_scores=evaluation_setgn_scores,
+                ablations[variant] = run_evaluation_variant(
+                    variant=variant, all_pairs=all_pairs, test_positives=test_positives,
+                    graph_scores=graph_scores, setgn_scores=setgn_scores,
                     semantic_scores=semantic_scores,
                 )
             except ValueError as exc:
-                ablation_results[variant] = {
-                    "sufficient_data": False,
-                    "message": str(exc),
-                }
+                ablations[variant] = {"sufficient_data": False, "message": str(exc)}
 
-        def distribution(values) -> dict[str, float]:
-            array = np.asarray(list(values), dtype=float)
-            if array.size == 0:
-                return {key: 0.0 for key in ("min", "max", "mean", "median", "std")}
-            return {
-                "min": round(float(array.min()), 6),
-                "max": round(float(array.max()), 6),
-                "mean": round(float(array.mean()), 6),
-                "median": round(float(np.median(array)), 6),
-                "std": round(float(array.std()), 6),
-            }
+        test_negatives = len(all_pairs) - len(test_positives)
 
-        train_pairs = {event.pair for event in train_events}
-        test_positive_scores = [
-            evaluation_setgn_scores[pair]
-            for pair in test_positives
-            if evaluation_setgn_scores and pair in evaluation_setgn_scores
-        ]
-        historical_scores = [
-            evaluation_setgn_scores[pair]
-            for pair in train_pairs
-            if evaluation_setgn_scores and pair in evaluation_setgn_scores
-        ]
-        negative_scores = [
-            evaluation_setgn_scores[pair]
-            for pair in test_negatives
-            if evaluation_setgn_scores and pair in evaluation_setgn_scores
-        ]
-        year_values = sorted({event.timestamp for event in temporal_graph.events})
-        evaluation_diagnostics = {
-            "training_year_range": [min((e.timestamp for e in train_events), default=None), max((e.timestamp for e in train_events), default=None)],
-            "validation_year_range": [min((e.timestamp for e in val_events), default=None), max((e.timestamp for e in val_events), default=None)],
-            "test_year_range": [min((e.timestamp for e in test_events), default=None), max((e.timestamp for e in test_events), default=None)],
-            "events_per_year": {str(year): sum(event.timestamp == year for event in temporal_graph.events) for year in year_values},
-            "se_tgn_logit_distribution": distribution((evaluation_setgn_diagnostics or {}).get("logits", {}).values()),
-            "se_tgn_score_distribution": distribution((evaluation_setgn_scores or {}).values()),
-            "se_tgn_historical_positive_distribution": distribution(historical_scores),
-            "se_tgn_test_positive_distribution": distribution(test_positive_scores),
-            "se_tgn_test_negative_distribution": distribution(negative_scores),
-            "gcn_score_distribution": distribution((evaluation_gnn_scores or {}).values()),
-            "semantic_score_distribution": distribution((semantic_scores or {}).values()),
-            "candidate_score_distribution": distribution(cand.get("candidate_score", 0.0) for cand in candidates),
+        def _years(events):
+            return [min((e.timestamp for e in events), default=None),
+                    max((e.timestamp for e in events), default=None)]
+
+        pos_scores = [setgn_scores[p] for p in test_positives if setgn_scores and p in setgn_scores]
+        neg_scores = [s for p, s in (setgn_scores or {}).items() if p not in test_positives]
+        diagnostics = {
+            "training_year_range": _years(train_events),
+            "validation_year_range": _years(val_events),
+            "test_year_range": _years(test_events),
+            "events_per_year": {
+                str(y): sum(e.timestamp == y for e in temporal_graph.events)
+                for y in temporal_graph.unique_years()
+            },
+            "training_vocabulary_size": len(vocabulary),
+            "pairs_excluded_as_seen_before_test": len(seen_before_test),
+            "test_pairs_with_unseen_concepts": n_test_pairs_new_concepts,
+            "se_tgn_early_stopping": bool(setgn_eval and setgn_eval.get("early_stopping")),
+            "se_tgn_training_history": (setgn_eval or {}).get("training_history"),
+            "se_tgn_logit_distribution": _distribution(((setgn_eval or {}).get("logits") or {}).values()),
+            "se_tgn_test_positive_distribution": _distribution(pos_scores),
+            "se_tgn_test_negative_distribution": _distribution(neg_scores),
+            "gcn_score_distribution": _distribution((gnn_scores or {}).values()),
+            "semantic_score_distribution": _distribution((semantic_scores or {}).values()),
             "pair_universe_size": len(all_pairs),
-            "test_positive_count": len(test_positives),
-            "test_negative_count": len(test_negatives),
         }
 
+        if len(test_positives) == 0:
+            message = ("No new concept pairs (between training-period concepts) appear in the "
+                       "test period, so new-link metrics cannot be computed.")
+        else:
+            message = ""
+
         return {
-            "sufficient_data": True,
+            "sufficient_data": any(m.get("sufficient_data") for m in baselines.values()),
             "sklearn_available": True,
+            "message": message,
             "train_events": len(train_events),
             "val_events": len(val_events),
             "test_events": len(test_events),
             "test_positives": len(test_positives),
-            "test_negatives": len(test_negatives),
+            "test_negatives": test_negatives,
             "evaluation_protocol": (
-                "Global concept-pair universe; positives are pairs observed in the held-out "
-                "test period and negatives are pairs not observed in that period. "
-                "Historical pairs may therefore be evaluated for recurrence."
+                "Chronological new-link prediction. Train / validation / test split by "
+                "publication year; vocabulary from training-period concepts only. The universe "
+                "is every pair of training concepts not observed before the test period; "
+                "positives first co-occur in the test period, negatives do not. Models and "
+                "baselines use pre-test data only. Hits@K = fraction of positives scored above "
+                "the K-th highest negative."
             ),
             "baselines": baselines,
-            "ablations": ablation_results,
-            "diagnostics": evaluation_diagnostics,
+            "ablations": ablations,
+            "diagnostics": diagnostics,
         }
 
     except Exception as exc:
-        logger.warning("Evaluation step failed: %s", exc)
-        return {
-            "sufficient_data": False,
-            "message": f"Evaluation error: {exc}",
-        }
+        logger.warning("Evaluation step failed: %s", exc, exc_info=True)
+        return {"sufficient_data": False, "message": f"Evaluation error: {exc}"}
 
 
-def _build_fallback_result(candidate: dict, G, papers: list[dict]) -> dict:
+# ─────────────────────────────────────────────────────────────
+# Template result when no valid LLM insight exists
+# ─────────────────────────────────────────────────────────────
+
+def _fmt(value: Optional[float]) -> str:
+    return "n/a" if value is None else f"{value:.3f}"
+
+
+def _build_fallback_result(candidate: dict, G, papers: list[dict], insight_only: bool = False) -> dict:
     """
-    Build a minimal final_result when LLM is not available.
-    Clearly marks content as auto-generated graph analysis without LLM.
+    Template insight built only from signals that were actually computed.
+
+    It makes no novelty, emergence or temporal claim: it states which papers
+    mention each concept, the measured scores, and what was not evaluated.
     """
     concept_a = candidate.get("concept_a", "")
     concept_b = candidate.get("concept_b", "")
+    titles_a = [p.get("title") or p["filename"] for p in papers if concept_a in p.get("concepts", [])]
+    titles_b = [p.get("title") or p["filename"] for p in papers if concept_b in p.get("concepts", [])]
+    both = [p["paper_id"] for p in papers
+            if concept_a in p.get("concepts", []) and concept_b in p.get("concepts", [])]
+    either = [p["paper_id"] for p in papers
+              if concept_a in p.get("concepts", []) or concept_b in p.get("concepts", [])]
+    weight = G[concept_a][concept_b].get("weight", 0) if G.has_edge(concept_a, concept_b) else 0
 
-    papers_a = [p.get("title") or p["filename"] for p in papers if concept_a in p.get("concepts", [])]
-    papers_b = [p.get("title") or p["filename"] for p in papers if concept_b in p.get("concepts", [])]
+    signals = [f"graph score {_fmt(candidate.get('graph_score'))}"]
+    if candidate.get("semantic_similarity") is not None:
+        signals.append(f"semantic similarity {_fmt(candidate.get('semantic_similarity'))}")
+    if candidate.get("setgn_active"):
+        signals.append(f"validated SE-TGN score {_fmt(candidate.get('setgn_score'))}")
+    if candidate.get("gnn_active"):
+        signals.append(f"validated GCN score {_fmt(candidate.get('gnn_score'))}")
 
-    supporting_ids = [
-        p["paper_id"]
-        for p in papers
-        if concept_a in p.get("concepts", []) or concept_b in p.get("concepts", [])
-    ]
-
-    setgn_note = ""
-    if candidate.get("setgn_active") and candidate.get("setgn_score") is not None:
-        setgn_note = (
-            f" SE-TGN temporal link-prediction score: {candidate['setgn_score']:.3f}."
-        )
-
+    cooccurrence = (
+        f"They co-occur in {len(both)} uploaded paper(s)."
+        if both else "They do not co-occur in any uploaded paper."
+    )
+    template = {
+        "research_direction": (
+            f"Candidate connection between '{concept_a}' and '{concept_b}', ranked "
+            f"#{candidate.get('rank', 1)} by an uncalibrated ranking score."
+        ),
+        "explanation": (
+            f"'{concept_a}' appears in {len(titles_a)} paper(s) "
+            f"({', '.join(titles_a[:3]) or 'none'}); '{concept_b}' appears in {len(titles_b)} "
+            f"({', '.join(titles_b[:3]) or 'none'}). {cooccurrence} "
+            f"Signals used: {', '.join(signals)} (co-occurrence edge weight {weight}). "
+            "This is a template summary of measured signals, not an AI-generated insight."
+        ),
+        "research_questions": [
+            f"Do the uploaded papers describe a concrete way to combine {concept_a} and {concept_b}?",
+            f"Which methods associated with {concept_a} have been applied to problems involving {concept_b}?",
+            f"What evidence outside this corpus exists for or against linking {concept_a} and {concept_b}?",
+        ],
+        "hypothesis": None,
+        "supporting_papers": both or either,
+        "limitations": (
+            "Generated from graph statistics only; no LLM evaluation was used. No claim of "
+            "novelty, emergence, or scientific validity is made. Scores reflect this corpus only."
+        ),
+        "source": "template",
+    }
+    if insight_only:
+        return template
     return {
-        "connection": candidate["connection"],
+        "connection": candidate.get("connection", f"{concept_a} + {concept_b}"),
         "novelty": None,
         "impact": None,
         "plausibility": None,
         "interdisciplinarity": None,
         "reasoning": None,
-        "research_direction": (
-            f"Potential temporal connection between '{concept_a}' and '{concept_b}' "
-            "identified through SE-TGN temporal graph analysis."
-        ),
-        "explanation": (
-            f"The concepts '{concept_a}' and '{concept_b}' show a potentially emerging "
-            f"relationship in the uploaded papers based on their temporal co-occurrence patterns.{setgn_note} "
-            f"'{concept_a}' appears in: {', '.join(papers_a[:3])}. "
-            f"'{concept_b}' appears in: {', '.join(papers_b[:3])}. "
-            "Enable LLM evaluation (set GEMINI_API_KEY) for a richer, AI-generated explanation."
-        ),
-        "research_questions": [
-            f"How can {concept_a} and {concept_b} be effectively combined in future research?",
-            f"What existing methods from {concept_a} could be applied to problems in {concept_b}?",
-            f"What are the key technical challenges in integrating {concept_a} with {concept_b}?",
-        ],
-        "hypothesis": (
-            f"[Model-generated — not LLM evaluated] "
-            f"Integrating {concept_a} with {concept_b} may yield improvements "
-            "in research outcomes compared to applying each approach independently."
-        ),
-        "supporting_papers": supporting_ids,
-        "limitations": (
-            "This insight was generated without LLM evaluation. It is based on "
-            "SE-TGN temporal graph analysis and graph co-occurrence metrics. "
-            "No scientific novelty or experimental validity is implied. "
-            "Set GEMINI_API_KEY to enable AI-powered CREF evaluation and GIC insight generation."
-        ),
+        **template,
     }

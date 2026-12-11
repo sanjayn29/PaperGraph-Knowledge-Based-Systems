@@ -9,9 +9,19 @@ import { errorMessage, api } from '../../services/api'
 import { cn } from '../../utils/cn'
 import { KEYS, storage } from '../../utils/storage'
 
-// Same opening message as the original interface (part of the conversation history sent to the backend).
+// Shown locally only — the greeting is never sent to the backend as conversation history.
 const GREETING =
   'Hello! I am your PaperGraph Research Assistant. Ask me anything about your uploaded corpus, top recommendations, research gaps, or experimental methodologies.'
+
+// Bounds on what is stored in localStorage and sent with each question.
+export const MAX_STORED_MESSAGES = 50
+export const MAX_HISTORY_SENT = 8
+
+const SOURCE_BADGE = {
+  gemini: { text: 'Gemini', tone: 'brand' },
+  rule_based: { text: 'Rule-based', tone: 'neutral' },
+  insufficient_evidence: { text: 'Not in corpus', tone: 'warning' },
+}
 
 export default function Assistant() {
   const { analysisId, overview } = useOutletContext()
@@ -26,22 +36,25 @@ function Chat({ analysisId, overview }) {
   const key = KEYS.chat(analysisId)
 
   // Chat history belongs to this analysis only (stored per analysis id).
-  const [messages, setMessages] = useState(() => storage.get(key, null) || [{ role: 'assistant', content: greeting }])
+  const [messages, setMessages] = useState(() => storage.get(key, null) || [{ role: 'assistant', content: greeting, greeting: true }])
   const [input, setInput] = useState('')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState(null)
   const endRef = useRef(null)
 
   useEffect(() => {
-    storage.set(key, messages)
+    storage.set(key, messages.slice(-MAX_STORED_MESSAGES))
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages, key])
 
   const ask = async (text) => {
     const query = text.trim()
     if (!query || pending) return
-    const history = messages.filter((m) => !m.error)
-    setMessages([...messages, { role: 'user', content: query }])
+    // Real exchanges only: no greeting, no failed requests, most recent first-N.
+    const history = messages
+      .filter((m) => !m.error && !m.greeting && m.content !== greeting)
+      .slice(-MAX_HISTORY_SENT)
+    setMessages((m) => [...m, { role: 'user', content: query }].slice(-MAX_STORED_MESSAGES))
     setInput('')
     setPending(true)
     setError(null)
@@ -51,7 +64,9 @@ function Chat({ analysisId, overview }) {
         query,
         history.map(({ role, content }) => ({ role, content })),
       )
-      setMessages((m) => [...m, { role: 'assistant', content: res.reply, llm: res.llm_available }])
+      setMessages((m) =>
+        [...m, { role: 'assistant', content: res.reply, source: res.source, model: res.model }].slice(-MAX_STORED_MESSAGES),
+      )
     } catch (err) {
       setError(errorMessage(err))
       setMessages((m) => [...m, { role: 'assistant', content: `Request failed: ${errorMessage(err)}`, error: true }])
@@ -60,7 +75,7 @@ function Chat({ analysisId, overview }) {
     }
   }
 
-  const clear = () => setMessages([{ role: 'assistant', content: greeting }])
+  const clear = () => setMessages([{ role: 'assistant', content: greeting, greeting: true }])
   const presets = config?.assistant_presets || []
   const suggestions = insights.data?.final_result?.research_questions || []
 
@@ -73,7 +88,9 @@ function Chat({ analysisId, overview }) {
             <p className="text-xs text-gray-500 dark:text-gray-400">Answers are grounded in this analysis’ corpus only.</p>
           </div>
           <div className="flex items-center gap-2">
-            <Badge tone={config?.status?.llm ? 'success' : 'warning'}>{config?.status?.llm ? 'Gemini' : 'Rule-based fallback'}</Badge>
+            <Badge tone={config?.status?.llm ? 'success' : 'warning'}>
+              {config?.status?.llm ? 'Gemini configured' : 'Rule-based fallback'}
+            </Badge>
             <Button variant="ghost" size="sm" icon={Eraser} onClick={clear} disabled={pending}>
               Clear
             </Button>
@@ -193,6 +210,13 @@ function Message({ m }) {
       >
         <span className="sr-only">{isUser ? 'You said:' : 'Assistant:'}</span>
         {isUser || m.error ? <p className="whitespace-pre-wrap">{m.content}</p> : <Markdown>{m.content}</Markdown>}
+        {!isUser && SOURCE_BADGE[m.source] && (
+          <div className="mt-1.5">
+            <Badge tone={SOURCE_BADGE[m.source].tone} title={m.model ? `Model: ${m.model}` : undefined}>
+              {SOURCE_BADGE[m.source].text}
+            </Badge>
+          </div>
+        )}
       </div>
     </div>
   )

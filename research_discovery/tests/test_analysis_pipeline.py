@@ -1,4 +1,4 @@
-"""Focused tests for chronological evaluation orchestration."""
+"""Tests for chronological, leakage-free evaluation and pipeline helpers."""
 
 from __future__ import annotations
 
@@ -7,105 +7,100 @@ from unittest.mock import patch
 import networkx as nx
 import numpy as np
 
-from services.analysis_pipeline import _run_evaluation
+from services.analysis_pipeline import _build_fallback_result, _run_evaluation
 from services.temporal_graph import TemporalEvent, TemporalGraph
 
 
-def _make_four_year_graph() -> TemporalGraph:
-    temporal_graph = TemporalGraph()
-    pairs = [("A", "B"), ("A", "C"), ("A", "D")]
-    for year in range(2020, 2024):
-        for source, target in pairs:
-            temporal_graph.add_event(
-                TemporalEvent(source, target, f"paper_{year}", year, np.zeros(384))
-            )
-    temporal_graph.sort()
-    return temporal_graph
+def _graph(pairs_by_year: dict[int, list[tuple[str, str]]]) -> TemporalGraph:
+    tg = TemporalGraph()
+    for year, pairs in pairs_by_year.items():
+        for i, (a, b) in enumerate(pairs):
+            tg.add_event(TemporalEvent(a, b, f"p{year}_{i}", year, np.zeros(384)))
+    tg.sort()
+    return tg
 
 
-def test_evaluation_trains_setgn_on_train_events_only_and_returns_metrics():
-    temporal_graph = _make_four_year_graph()
-    all_pairs = [
-        ("A", "B"),
-        ("A", "C"),
-        ("A", "D"),
-        ("B", "C"),
-        ("B", "D"),
-        ("C", "D"),
+# 4 years → train {2020, 2021}, val {2022}, test {2023}
+PAIRS = {
+    2020: [("A", "B"), ("A", "C"), ("B", "C"), ("D", "E")],
+    2021: [("A", "B"), ("C", "D"), ("E", "F")],
+    2022: [("B", "D"), ("A", "B")],
+    # A-B recurs (must NOT be a positive), A-D / B-E / C-F are new, X is unseen in training
+    2023: [("A", "B"), ("A", "D"), ("B", "E"), ("C", "F"), ("A", "X")],
+}
+
+
+def _fake_setgn(captured):
+    def fake(train_events, val_events, vocabulary, pairs, query_time, embeddings, seed=42):
+        captured.update(train=train_events, val=val_events, vocab=vocabulary,
+                        pairs=pairs, query_time=query_time)
+        return {"scores": {p: 0.5 for p in pairs}, "logits": {p: 0.0 for p in pairs},
+                "training_history": {}, "early_stopping": False}
+    return fake
+
+
+def test_evaluation_has_no_leakage():
+    tg = _graph(PAIRS)
+    captured: dict = {}
+    with patch("services.se_tgn.score_setgn_for_evaluation", side_effect=_fake_setgn(captured)):
+        result = _run_evaluation(tg, concept_embeddings={})
+
+    # Model sees training years only; validation precedes the test period.
+    assert {e.timestamp for e in captured["train"]} == {2020, 2021}
+    assert {e.timestamp for e in captured["val"]} == {2022}
+    assert captured["query_time"] == 2023.0
+    # Vocabulary comes from the training period only (no X).
+    assert captured["vocab"] == ["A", "B", "C", "D", "E", "F"]
+    # Pairs seen before the test period are not in the universe.
+    universe = set(captured["pairs"])
+    for seen in [("A", "B"), ("A", "C"), ("B", "C"), ("D", "E"), ("C", "D"), ("E", "F"), ("B", "D")]:
+        assert seen not in universe
+    assert ("A", "X") not in universe
+    # 15 vocabulary pairs − 7 seen = 8; new positives are A-D, B-E, C-F.
+    assert result["test_positives"] == 3
+    assert result["test_negatives"] == 5
+    assert result["diagnostics"]["test_pairs_with_unseen_concepts"] == 1
+
+
+def test_evaluation_reports_baselines_and_renamed_ablation_on_same_pairs():
+    tg = _graph(PAIRS)
+    emb = {c: np.array([float(i + 1), 1.0]) for i, c in enumerate("ABCDEF")}
+    with patch("services.se_tgn.score_setgn_for_evaluation", side_effect=_fake_setgn({})):
+        result = _run_evaluation(tg, concept_embeddings=emb,
+                                 scoring={"weights": {"graph": 0.57, "semantic": 0.43}})
+
+    assert set(result["ablations"]) == {"se_tgn_only", "graph_only", "semantic_only"}
+    for name in ("Random", "Common Neighbours", "Static Graph", "Semantic-only",
+                 "SE-TGN", "PaperGraph Ranking"):
+        assert name in result["baselines"]
+    totals = {m["n_total"] for m in result["baselines"].values() if m.get("sufficient_data")}
+    assert totals == {8}
+    # SE-TGN scores were constant in this fake → flagged, not presented as meaningful.
+    assert result["baselines"]["SE-TGN"]["constant_scores"] is True
+
+
+def test_evaluation_requires_four_years():
+    tg = _graph({2020: [("A", "B")], 2021: [("A", "C")]})
+    result = _run_evaluation(tg, concept_embeddings={})
+    assert result["sufficient_data"] is False
+    assert "4 distinct publication years" in result["message"]
+
+
+def test_fallback_result_makes_no_unsupported_claims():
+    papers = [
+        {"paper_id": "p1", "filename": "a.pdf", "title": "Paper One", "concepts": ["X", "Y"]},
+        {"paper_id": "p2", "filename": "b.pdf", "title": "Paper Two", "concepts": ["X"]},
     ]
-    captured = {}
-
-    def fake_compute_setgn_diagnostics(*args, **kwargs):
-        captured["training_events"] = kwargs["training_events"]
-        captured["concept_names"] = kwargs["concept_names"]
-        return {
-            "scores": {pair: 0.5 for pair in all_pairs},
-            "logits": {pair: 0.0 for pair in all_pairs},
-        }
-
-    with patch(
-        "services.se_tgn.compute_setgn_score_diagnostics", side_effect=fake_compute_setgn_diagnostics
-    ):
-        result = _run_evaluation(
-            temporal_graph=temporal_graph,
-            candidates=[],
-            setgn_scores={pair: 0.1 for pair in all_pairs},
-            gnn_scores=None,
-            concept_embeddings={},
-            G=nx.Graph(),
-        )
-
-    assert [event.timestamp for event in captured["training_events"]] == [
-        2020,
-        2020,
-        2020,
-        2021,
-        2021,
-        2021,
-    ]
-    assert 2023 not in [event.timestamp for event in captured["training_events"]]
-    assert captured["concept_names"] == ["A", "B", "C", "D"]
-    assert result["sufficient_data"] is True
-    assert result["test_events"] == 3
-    assert result["baselines"]["SE-TGN"]["sufficient_data"] is True
-
-
-def test_evaluation_ablations_use_same_test_universe():
-    temporal_graph = _make_four_year_graph()
-    all_pairs = [
-        ("A", "B"),
-        ("A", "C"),
-        ("A", "D"),
-        ("B", "C"),
-        ("B", "D"),
-        ("C", "D"),
-    ]
-    embeddings = {
-        concept: np.array([float(index + 1), 1.0])
-        for index, concept in enumerate(("A", "B", "C", "D"))
-    }
-
-    def fake_compute_setgn_diagnostics(*args, **kwargs):
-        return {
-            "scores": {pair: 0.5 for pair in all_pairs},
-            "logits": {pair: 0.0 for pair in all_pairs},
-        }
-
-    with patch(
-        "services.se_tgn.compute_setgn_score_diagnostics", side_effect=fake_compute_setgn_diagnostics
-    ):
-        result = _run_evaluation(
-            temporal_graph=temporal_graph,
-            candidates=[],
-            setgn_scores=None,
-            gnn_scores=None,
-            concept_embeddings=embeddings,
-            G=nx.Graph(),
-        )
-
-    ablations = result["ablations"]
-    assert set(ablations) == {"full", "graph_only", "semantic_only"}
-    assert all(metrics["sufficient_data"] for metrics in ablations.values())
-    assert {metrics["n_positive"] for metrics in ablations.values()} == {3}
-    assert {metrics["n_negative"] for metrics in ablations.values()} == {3}
-    assert {metrics["n_total"] for metrics in ablations.values()} == {6}
+    G = nx.Graph()
+    G.add_edge("X", "Y", weight=1)
+    cand = {"concept_a": "X", "concept_b": "Y", "connection": "X + Y", "rank": 1,
+            "graph_score": 0.4, "semantic_similarity": 0.3, "setgn_score": 0.9,
+            "setgn_active": False, "gnn_active": False}
+    out = _build_fallback_result(cand, G, papers)
+    text = " ".join(str(v) for v in out.values()).lower()
+    assert out["source"] == "template"
+    assert "se-tgn" not in text          # SE-TGN not validated → not mentioned
+    assert "emerging" not in text
+    assert "probability" not in text
+    assert out["hypothesis"] is None
+    assert out["supporting_papers"] == ["p1"]

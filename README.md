@@ -1,6 +1,6 @@
 # 🚀 PaperGraph — Setup & Contribution Guide
 
-> A synergistic **Temporal Graph Neural Network (SE-TGN) + Large Language Model (LLM)** framework for scientific research discovery.
+> A temporal-graph + LLM framework for exploring candidate concept connections in uploaded research papers. Learned models (SE-TGN, GCN) are used only when they pass a validation gate; scores are uncalibrated rankings, not probabilities.
 
 ---
 
@@ -8,7 +8,7 @@
 
 Make sure you have the following installed on your machine:
 
-1. **Python 3.11+**: Check with `python --version`. *(On Windows, make sure "Add Python to PATH" is checked).*
+1. **Python 3.11+** (tested on 3.13): Check with `python --version`. *(On Windows, make sure "Add Python to PATH" is checked).*
 2. **Node.js 20+ and npm** (for the React frontend): Check with `node --version`.
 3. **Git**: Check with `git --version`.
 
@@ -51,7 +51,7 @@ Copy `research_discovery/.env.example` to `research_discovery/.env` and fill in 
 ```env
 GEMINI_API_KEY=your_actual_gemini_api_key
 ```
-The key is read only by the Python backend. It is never sent to the browser.
+The key is read only by the Python backend. It is never sent to the browser. Without a key, CREF/GIC are skipped and the assistant answers from the stored analysis. `.env.example` documents every other setting (API token, upload and page limits, rate limit, retention).
 
 ### 5. Install the frontend
 From the repository root:
@@ -93,13 +93,13 @@ For a production build, run `npm run build` in `frontend/`. The static output in
 
 ## 🧪 Running Tests
 
-**Backend** (from `research_discovery/`): 155 tests across temporal graphs, SE-TGN, evaluators, processors, pipeline regressions, and the REST API.
+**Backend** (from `research_discovery/`): 250 tests covering PDF processing, concepts, graphs, SE-TGN and GCN validation, scoring, evaluation (leakage checks), extensions, the mocked Gemini client and the REST API (including security limits). No test calls Gemini or modifies `data/`.
 
 ```bash
-python -m pytest tests/ -v
+python -m pytest tests/ -q
 ```
 
-**Frontend** (from `frontend/`): component, hook, and API-client tests with Vitest.
+**Frontend** (from `frontend/`): 39 component, page, hook, and API-client tests with Vitest.
 
 ```bash
 npm test

@@ -1,7 +1,7 @@
 """
 state.py
 ────────
-Server-side replacements for Streamlit session state.
+Server-side upload-session, job and result state.
 
 UploadStore  — per-upload-session PDF storage (st.file_uploader + year inputs)
 JobManager   — background pipeline execution with real progress
@@ -72,8 +72,22 @@ class UploadedPaper:
     path: Path
     detected_year: Optional[int]
     year_source: str
-    year: int
+    year: Optional[int]                 # None = not detected and not entered
     preview: dict = field(default_factory=dict)
+    content_sha256: str = ""
+    year_confidence: str = "none"
+    year_edited: bool = False           # True once the user entered a different year
+    page_count: int = 0
+    research_signals: list = field(default_factory=list)
+    looks_like_research: bool = True
+
+    def year_override(self):
+        """What the pipeline receives for this file's year (None = detect/estimate)."""
+        if self.year_edited and self.year is not None:
+            return int(self.year)  # user-entered → 'manual'
+        if self.detected_year is not None:
+            return {"year": int(self.detected_year), "source": self.year_source}
+        return None
 
     def public(self) -> dict:
         return {
@@ -81,8 +95,13 @@ class UploadedPaper:
             "filename": self.filename,
             "size": self.size,
             "detected_year": self.detected_year,
-            "year_source": self.year_source,
+            "year_source": "manual" if self.year_edited else self.year_source,
+            "year_confidence": "high" if self.year_edited else self.year_confidence,
+            "year_edited": self.year_edited,
             "year": self.year,
+            "page_count": self.page_count,
+            "looks_like_research": self.looks_like_research,
+            "research_signals": list(self.research_signals),
             "preview": self.preview,
         }
 
@@ -100,7 +119,7 @@ class UploadSession:
 
 class _PipelineFile:
     """
-    Minimal stand-in for the Streamlit UploadedFile object that
+    Minimal uploaded-file object (name + bytes) that
     services.pdf_processor.process_pdfs() expects (``.name`` + ``.read()``).
     """
 
@@ -110,21 +129,6 @@ class _PipelineFile:
 
     def read(self) -> bytes:
         return self._path.read_bytes()
-
-
-def _preview_pdf(data: bytes, filename: str) -> dict:
-    """Metadata preview using the existing PDF processor (no full text kept)."""
-    from services.pdf_processor import process_pdf
-
-    paper = process_pdf(data, filename, 0)
-    if "parse_error" in paper:
-        return {"parse_error": paper["parse_error"]}
-    abstract = paper.get("abstract", "") or ""
-    return {
-        "title": paper.get("title", ""),
-        "authors": paper.get("authors", [])[:10],
-        "abstract": abstract[:600] + ("…" if len(abstract) > 600 else ""),
-    }
 
 
 class UploadStore:
@@ -180,7 +184,7 @@ class UploadStore:
 
     # -- files -------------------------------------------------------------
     def add_file(self, session: UploadSession, raw_name: str | None, data: bytes) -> UploadedPaper:
-        from services.pdf_processor import peek_pdf_year
+        from services.pdf_processor import inspect_pdf, looks_like_research_paper
 
         filename = sanitize_filename(raw_name)
         if not filename.lower().endswith(".pdf"):
@@ -192,31 +196,48 @@ class UploadStore:
         if not data.lstrip()[:5].startswith(b"%PDF-"):
             raise ApiError(400, f"'{filename}' does not look like a valid PDF document.")
 
+        # One lightweight pass (first pages only) for validation, year and preview.
+        info = inspect_pdf(data, filename)
+        if not info["valid"]:
+            raise ApiError(400, f"'{filename}' could not be opened: {info['error']}.")
+        if info["page_count"] > self.settings.max_pdf_pages_hard:
+            raise ApiError(
+                413, f"'{filename}' has {info['page_count']} pages "
+                     f"(limit {self.settings.max_pdf_pages_hard}).",
+            )
+
+        detected_year = info["detected_year"]
+        file_id = uuid.uuid4().hex[:12]
+        paper = UploadedPaper(
+            file_id=file_id,
+            filename=filename,
+            size=len(data),
+            path=session.directory / f"{file_id}.pdf",
+            detected_year=detected_year,
+            year_source=info["year_source"],
+            year=int(detected_year) if detected_year else None,
+            preview=info["preview"],
+            content_sha256=info["content_sha256"],
+            year_confidence=info["year_confidence"],
+            page_count=info["page_count"],
+            research_signals=info["research_signals"],
+            looks_like_research=looks_like_research_paper(info["research_signals"]),
+        )
+
+        # All checks and the insert happen under one lock, so concurrent uploads
+        # cannot exceed the limit or add the same file twice.
         with self._lock:
             if session.consumed or session.running:
                 raise ApiError(409, "This upload session is already being analyzed. Start a new upload.")
             if len(session.files) >= self.settings.max_papers:
                 raise ApiError(400, f"At most {self.settings.max_papers} PDFs can be analyzed together.")
-            if any(f.filename == filename for f in session.files.values()):
-                # process_pdfs() keys manual years by filename, so names must be unique.
-                raise ApiError(409, f"A file named '{filename}' is already in this upload.")
-
-        file_id = uuid.uuid4().hex[:12]
-        path = session.directory / f"{file_id}.pdf"
-        path.write_bytes(data)
-
-        detected_year, source = peek_pdf_year(data, filename)
-        paper = UploadedPaper(
-            file_id=file_id,
-            filename=filename,
-            size=len(data),
-            path=path,
-            detected_year=detected_year,
-            year_source=source,
-            year=int(detected_year) if detected_year else self.settings.default_year,
-            preview=_preview_pdf(data, filename),
-        )
-        with self._lock:
+            for existing in session.files.values():
+                if existing.filename == filename:
+                    # Years are keyed by filename in the pipeline, so names must be unique.
+                    raise ApiError(409, f"A file named '{filename}' is already in this upload.")
+                if existing.content_sha256 == paper.content_sha256:
+                    raise ApiError(409, f"'{filename}' has the same content as '{existing.filename}'.")
+            paper.path.write_bytes(data)
             session.files[file_id] = paper
         return paper
 
@@ -243,15 +264,20 @@ class UploadStore:
                         f"Year must be between {self.settings.min_year} and {self.settings.max_year}.",
                     )
             for file_id, year in years.items():
-                session.files[file_id].year = int(year)
+                paper = session.files[file_id]
+                paper.year = int(year)
+                # Confirming the detected year keeps its original source.
+                paper.year_edited = paper.detected_year is None or int(year) != paper.detected_year
 
     def public(self, session: UploadSession) -> dict:
-        n = len(session.files)
+        with self._lock:
+            files = list(session.files.values())
+        n = len(files)
         return {
             "session_id": session.session_id,
-            "files": [f.public() for f in session.files.values()],
+            "files": [f.public() for f in files],
             "file_count": n,
-            "total_size": sum(f.size for f in session.files.values()),
+            "total_size": sum(f.size for f in files),
             "ready": self.settings.min_papers <= n <= self.settings.max_papers,
             "job_id": session.job_id,
         }
@@ -285,6 +311,11 @@ class ResultStore:
         with self._lock:
             self._unsaved[analysis_id] = to_jsonable(record)
         return analysis_id
+
+    def forget(self, analysis_id: str) -> None:
+        with self._lock:
+            self._cache.pop(analysis_id, None)
+            self._unsaved.pop(analysis_id, None)
 
     def get(self, analysis_id: str) -> dict:
         from services.history_service import _ANALYSIS_ID_RE, load_analysis
@@ -332,6 +363,7 @@ class Job:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
+    finished_ts: Optional[float] = None
 
     def public(self) -> dict:
         progress = 100 if self.status == "completed" else int(self.step / self.total * 100) if self.total else 0
@@ -370,6 +402,21 @@ class JobManager:
         self._lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="papergraph-pipeline")
 
+    def prune(self) -> None:
+        """Forget finished jobs older than the upload TTL (bounded memory)."""
+        cutoff = time.time() - self.settings.upload_ttl_minutes * 60
+        with self._lock:
+            stale = [
+                jid for jid, j in self._jobs.items()
+                if j.status in {"completed", "failed"} and j.finished_ts and j.finished_ts < cutoff
+            ]
+            for jid in stale:
+                self._jobs.pop(jid, None)
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.status in {"queued", "running"})
+
     def get(self, job_id: str) -> Job:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -379,6 +426,7 @@ class JobManager:
 
     def start(self, session: UploadSession) -> tuple[Job, bool]:
         """Start (or return the existing) job for an upload session."""
+        self.prune()
         with self._lock:
             if session.job_id:
                 existing = self._jobs.get(session.job_id)
@@ -393,6 +441,10 @@ class JobManager:
                 )
             if n > self.settings.max_papers:
                 raise ApiError(400, f"Please upload at most {self.settings.max_papers} PDFs (you have {n}).")
+            if self.active_count() >= self.settings.max_queued_jobs:
+                raise ApiError(
+                    429, "The analysis queue is full. Please wait for a running analysis to finish.",
+                )
 
             job = Job(job_id=uuid.uuid4().hex, session_id=session.session_id, file_count=n)
             self._jobs[job.job_id] = job
@@ -401,8 +453,13 @@ class JobManager:
 
             # Snapshot inputs now so later session changes cannot leak in.
             files = [_PipelineFile(f.filename, f.path) for f in session.files.values()]
-            # app.py sent a year for every file (detected, default, or corrected).
-            year_overrides = {f.filename: int(f.year) for f in session.files.values()}
+            # Detected years keep their source; user-entered years are 'manual';
+            # files with no detected or entered year are estimated (with a warning).
+            year_overrides = {
+                f.filename: f.year_override()
+                for f in session.files.values()
+                if f.year_override() is not None
+            }
 
         self._executor.submit(self._run, job, session, files, year_overrides)
         return job, True
@@ -435,6 +492,7 @@ class JobManager:
             session.running = False
             job.warnings = [str(w) for w in result.get("warnings", [])]
             job.finished_at = datetime.now().isoformat()
+            job.finished_ts = time.time()
             if not result.get("success"):
                 job.status = "failed"
                 job.error = result.get("error") or "Unknown error"

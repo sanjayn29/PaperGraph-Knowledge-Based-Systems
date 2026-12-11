@@ -58,7 +58,10 @@ def test_fallback_research_assistant():
         # Deterministic answer for "why recommended?"
         ans_why = query_research_assistant(PRESET_QUESTIONS["why_recommended"], mock_result)
         assert "GNN + Healthcare" in ans_why
-        assert "Candidate Score" in ans_why
+        assert "Candidate score" in ans_why
+        assert "uncalibrated" in ans_why
+        assert "high probability" not in ans_why.lower()
+        assert "not a probability" in ans_why
 
         # Deterministic answer for research questions
         ans_rq = query_research_assistant(PRESET_QUESTIONS["research_questions"], mock_result)

@@ -84,46 +84,61 @@ _CODE_FENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Matches the outermost { … } JSON object
-_JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}", re.DOTALL)
-
-# Matches the outermost [ … ] JSON array
-_JSON_ARRAY_RE = re.compile(r"\[[\s\S]*\]", re.DOTALL)
+def _balanced_spans(text: str, open_ch: str, close_ch: str):
+    """Yield every balanced {…} or […] span, respecting JSON strings and escapes."""
+    for start, ch in enumerate(text):
+        if ch != open_ch:
+            continue
+        depth = 0
+        in_string = False
+        escaped = False
+        for idx in range(start, len(text)):
+            c = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_string = False
+                continue
+            if c == '"':
+                in_string = True
+            elif c == open_ch:
+                depth += 1
+            elif c == close_ch:
+                depth -= 1
+                if depth == 0:
+                    yield text[start:idx + 1]
+                    break
 
 
 def extract_json_from_llm_response(response_text: str) -> dict | list | None:
     """
-    Robustly extract a JSON object or array from an LLM response that may:
-    - Be wrapped in markdown code fences (```json … ```)
-    - Contain prose before/after the JSON
-    - Have extra trailing commas or minor formatting issues
-
-    Returns the parsed Python object, or None if extraction fails.
+    Extract the first valid JSON object (or array) from an LLM response that may
+    be wrapped in code fences or surrounded by prose. Uses a balanced-bracket
+    scan instead of a greedy regex, so text such as "{a} … {b}" or several
+    objects in one reply is handled correctly. Returns None if nothing parses.
     """
     if not response_text:
         return None
 
-    # Strategy 1: look inside code fences
     fence_match = _CODE_FENCE_RE.search(response_text)
     if fence_match:
-        candidate = fence_match.group(1).strip()
-        result = _try_parse(candidate)
+        result = _try_parse(fence_match.group(1).strip())
         if result is not None:
             return result
 
-    # Strategy 2: find the outermost { … }
-    obj_match = _JSON_OBJECT_RE.search(response_text)
-    if obj_match:
-        result = _try_parse(obj_match.group(0))
-        if result is not None:
-            return result
+    stripped = response_text.strip()
+    whole = _try_parse(stripped)
+    if whole is not None:
+        return whole
 
-    # Strategy 3: find the outermost [ … ]
-    arr_match = _JSON_ARRAY_RE.search(response_text)
-    if arr_match:
-        result = _try_parse(arr_match.group(0))
-        if result is not None:
-            return result
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        for span in _balanced_spans(response_text, open_ch, close_ch):
+            result = _try_parse(span)
+            if result is not None:
+                return result
 
     logger.warning("Could not extract JSON from LLM response (length=%d)", len(response_text))
     return None

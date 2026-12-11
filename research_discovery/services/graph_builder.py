@@ -12,7 +12,10 @@ snapshot graph from 5–10 uploaded PDFs.
 Graph schema
 ------------
 Nodes : unique canonical concept strings
-  - attributes: frequency (total co-occurrence count), paper_count (# papers)
+  - attributes: frequency   (term frequency: lines mentioning the concept,
+                             summed over papers; falls back to paper_count
+                             for records without concept_frequencies)
+                paper_count (# papers containing the concept)
 
 Edges : connect any two concepts that appear together in the same paper
   - attributes:
@@ -49,13 +52,14 @@ def build_graph(
     G = nx.Graph()
 
     # ── Collect all concepts and their paper membership ───────
-    concept_freq: dict[str, int] = {}          # concept → total mentions
+    concept_freq: dict[str, int] = {}          # concept → term frequency
     concept_papers: dict[str, set[str]] = {}   # concept → set of paper_ids
 
     for paper in papers:
         pid = paper["paper_id"]
-        for concept in paper.get("concepts", []):
-            concept_freq[concept] = concept_freq.get(concept, 0) + 1
+        term_freqs = paper.get("concept_frequencies") or {}
+        for concept in dict.fromkeys(paper.get("concepts", [])):
+            concept_freq[concept] = concept_freq.get(concept, 0) + int(term_freqs.get(concept, 1))
             if concept not in concept_papers:
                 concept_papers[concept] = set()
             concept_papers[concept].add(pid)

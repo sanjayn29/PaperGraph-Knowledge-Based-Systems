@@ -23,10 +23,16 @@ function Body({ data }) {
 
   return (
     <div className="space-y-6">
-      <p className="text-sm text-gray-600 dark:text-gray-300">Emergent synergies bridging different scientific disciplines among the ranked candidates.</p>
+      <p className="text-sm text-gray-600 dark:text-gray-300">
+        Ranked candidate pairs whose concepts were classified into two different domains. Concepts whose domain is uncertain are not
+        included. Scores are heuristic and describe this corpus only.
+      </p>
 
       <Card>
-        <CardHeader title={`Scientific domains (${data.domains.length})`} description="Each extracted concept is classified into one domain" />
+        <CardHeader
+          title={`Scientific domains (${data.domains.length})`}
+          description="Concepts are classified by keyword match or embedding similarity; the rest are marked Uncertain"
+        />
         <CardBody>
           <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
             {data.domains.map((d) => (
@@ -55,6 +61,8 @@ function Body({ data }) {
         />
       )}
 
+      {data.formula && <p className="text-xs text-gray-500 dark:text-gray-400">{data.formula}</p>}
+
       {!data.available ? (
         <EmptyState icon={GitFork} title="Cross-domain discovery not available" description="This saved analysis predates cross-domain discovery." />
       ) : data.discoveries.length === 0 ? (
@@ -77,19 +85,23 @@ function Body({ data }) {
                   </h3>
                   <div className="text-right">
                     <div className="text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-50">{fmt(d.cross_domain_score)}</div>
-                    <div className="text-[11px] text-gray-500">synergy score</div>
+                    <div className="text-[11px] text-gray-500">heuristic cross-domain score</div>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
                   <DomainChip domain={d.domain_a} domains={data.domains} /> ⇄ <DomainChip domain={d.domain_b} domains={data.domains} />
                 </div>
                 <div className="grid gap-2 sm:grid-cols-2">
-                  <ScoreBar label="Semantic compatibility" value={d.semantic_compatibility} />
+                  {d.semantic_compatibility != null && <ScoreBar label="Semantic compatibility" value={d.semantic_compatibility} />}
                   <ScoreBar label="Interdisciplinary distance" value={d.domain_distance} />
+                  {d.gap_score != null && <ScoreBar label="Research-gap score" value={d.gap_score} />}
                 </div>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Base candidate score {fmt(d.base_candidate_score)}. Synergy = 0.40 × domain distance + 0.30 × semantic compatibility + 0.20 × gap score
-                  + 0.10 × temporal emergence.
+                  Base candidate score {fmt(d.base_candidate_score)}.{' '}
+                  {d.components_used?.length
+                    ? `Components used: ${d.components_used.join(', ')} (weights renormalised over these).`
+                    : data.formula || ''}
+                  {d.domain_distance_source ? ` Domain distance from ${d.domain_distance_source}.` : ''}
                 </p>
                 <Link
                   to={`../evidence?c=${encodeURIComponent(`${d.concept_a} + ${d.concept_b}`)}`}

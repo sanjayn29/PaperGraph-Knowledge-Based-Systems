@@ -21,7 +21,9 @@ export function EvidencePanel({ provenance }) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center gap-2">
         <EvidenceStrength strength={provenance.evidence_strength} />
-        <span className="text-xs text-gray-500 dark:text-gray-400">{STRENGTH_HELP[provenance.evidence_strength]}</span>
+        <span className="text-xs text-gray-500 dark:text-gray-400">
+          {provenance.evidence_basis || STRENGTH_HELP[provenance.evidence_strength]}
+        </span>
       </div>
 
       <section>
@@ -50,6 +52,9 @@ export function EvidencePanel({ provenance }) {
                 {p.evidence_excerpt && (
                   <blockquote className="mt-2 border-l-2 border-gray-200 pl-3 text-xs text-gray-600 italic dark:border-gray-700 dark:text-gray-400">
                     {p.evidence_excerpt}
+                    {p.excerpt_verified === true && (
+                      <span className="ml-1 not-italic text-[10px] text-emerald-600 dark:text-emerald-400">(verbatim from PDF)</span>
+                    )}
                   </blockquote>
                 )}
               </li>
@@ -90,9 +95,9 @@ export function EvidencePanel({ provenance }) {
             <Sigma className="h-4 w-4 text-gray-400" aria-hidden /> Model & semantic evidence
           </h3>
           <dl className="space-y-1 text-xs">
-            <Row k="Candidate score" v={fmt(ms.candidate_score)} />
-            <Row k="SE-TGN score" v={fmt(ms.setgn_score)} />
-            <Row k="Independent GCN score" v={fmt(ms.gnn_score)} />
+            <Row k="Ranking score (uncalibrated)" v={fmt(ms.candidate_score)} />
+            <Row k={ms.setgn_used_in_ranking ? 'SE-TGN score' : 'SE-TGN score (not used)'} v={fmt(ms.setgn_score)} />
+            <Row k={ms.gnn_used_in_ranking ? 'GCN score' : 'GCN score (not used)'} v={fmt(ms.gnn_score)} />
             <Row k="Graph score" v={fmt(ms.graph_score)} />
             <Row k={`${se.metric || 'Cosine similarity'} (${se.embedding_dimension || 384}-d)`} v={fmt(se.similarity)} />
           </dl>

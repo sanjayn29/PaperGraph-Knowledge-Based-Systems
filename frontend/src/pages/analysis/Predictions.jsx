@@ -118,18 +118,21 @@ function CandidateList({ analysisId, view, original, personalized }) {
   const pageCount = Math.ceil(rows.length / PAGE)
   const pageRows = rows.slice((page - 1) * PAGE, page * PAGE)
 
+  // Current rating per pair ("a + b" → feedback type); one rating per pair.
+  const ratings = profile?.feedback_by_pair || {}
+
   const sendFeedback = async (cand, type) => {
     setBusy(`${cand.candidate_id}:${type}`)
+    const body = { candidate_id: cand.candidate_id, concept_a: cand.concept_a, concept_b: cand.concept_b }
+    const undo = ratings[`${cand.concept_a} + ${cand.concept_b}`] === type
     try {
-      const updated = await api.feedback(analysisId, {
-        candidate_id: cand.candidate_id,
-        concept_a: cand.concept_a,
-        concept_b: cand.concept_b,
-        feedback_type: type,
-      })
+      // Clicking the active rating again removes it; another rating replaces it.
+      const updated = undo
+        ? await api.removeFeedback(analysisId, body)
+        : await api.feedback(analysisId, { ...body, feedback_type: type })
       // The response is the recomputed personalized ranking — update the cache in place.
       setCached(`analysis:${analysisId}:personalized-ranking`, updated)
-      toast.success(FEEDBACK_TOAST[type])
+      toast.success(undo ? 'Rating removed' : FEEDBACK_TOAST[type])
     } catch (err) {
       toast.error(errorMessage(err))
     } finally {
@@ -209,13 +212,13 @@ function CandidateList({ analysisId, view, original, personalized }) {
                 <div className="text-right">
                   <div className="text-xl font-semibold tabular-nums text-gray-900 dark:text-gray-50">{fmt(score)}</div>
                   <div className="text-[11px] text-gray-500 dark:text-gray-400">
-                    {isPers ? `personalized (orig. ${fmt(c.candidate_score)})` : 'candidate score'}
+                    {isPers ? `personalized (orig. ${fmt(c.candidate_score)})` : 'ranking score (uncalibrated)'}
                   </div>
                 </div>
               </div>
               <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4">
-                <Metric k="SE-TGN" v={fmt(c.setgn_score)} />
-                <Metric k="Independent GCN" v={fmt(c.gnn_score)} />
+                <Metric k={c.setgn_active ? 'SE-TGN' : 'SE-TGN (not used)'} v={fmt(c.setgn_score)} />
+                <Metric k={c.gnn_active ? 'GCN' : 'GCN (not used)'} v={fmt(c.gnn_score)} />
                 <Metric k="Semantic" v={fmt(c.semantic_similarity)} />
                 <Metric k="Graph" v={fmt(c.graph_score)} />
               </dl>
@@ -227,6 +230,7 @@ function CandidateList({ analysisId, view, original, personalized }) {
                 <FeedbackButtons
                   options={config?.feedback_options}
                   connection={c.connection}
+                  selected={ratings[`${c.concept_a} + ${c.concept_b}`] || null}
                   busy={busy?.startsWith(`${c.candidate_id}:`) ? busy.split(':')[1] : null}
                   onFeedback={(type) => sendFeedback(c, type)}
                 />
@@ -261,21 +265,27 @@ function CandidateDetail({ c, isPers }) {
     <div className="space-y-5 text-sm">
       <section className="space-y-2.5">
         <h3 className="font-semibold text-gray-900 dark:text-gray-100">Score breakdown</h3>
-        <ScoreBar label="Candidate score" value={c.candidate_score} />
+        <ScoreBar label="Ranking score (uncalibrated, not a probability)" value={c.candidate_score} />
         {isPers && <ScoreBar label="Personalized score" value={c.personalized_score} color="var(--series-7)" />}
-        {c.setgn_score != null && <ScoreBar label="SE-TGN score (temporal link prediction)" value={c.setgn_score} />}
-        {c.gnn_score != null && <ScoreBar label="Independent GCN baseline" value={c.gnn_score} />}
-        <ScoreBar label="Semantic similarity (cosine)" value={c.semantic_similarity} />
-        <ScoreBar label="Graph score (structural)" value={c.graph_score} />
+        {c.setgn_score != null && (
+          <ScoreBar label={`SE-TGN score${c.setgn_active ? '' : ' — not used: did not pass validation'}`} value={c.setgn_score} />
+        )}
+        {c.gnn_score != null && (
+          <ScoreBar label={`GCN score${c.gnn_active ? '' : ' — not used: did not pass validation'}`} value={c.gnn_score} />
+        )}
+        {c.semantic_similarity != null && <ScoreBar label="Semantic similarity (cosine)" value={c.semantic_similarity} />}
+        <ScoreBar label="Graph score (structural heuristic)" value={c.graph_score} />
         <p className="text-xs text-gray-500 dark:text-gray-400">Formula: {c.ranking_formula || 'N/A'}</p>
         {c.gnn_score_scope && <p className="text-xs text-gray-500 dark:text-gray-400">GCN scope: {c.gnn_score_scope}</p>}
-        {c.prediction_time && <p className="text-xs text-gray-500 dark:text-gray-400">Predicted link horizon: {c.prediction_time}</p>}
+        {c.setgn_active && c.prediction_time && (
+          <p className="text-xs text-gray-500 dark:text-gray-400">SE-TGN query time: {c.prediction_time}</p>
+        )}
       </section>
-      {gap && gap.status !== 'standard' && (
+      {gap && (gap.detected ?? gap.status !== 'standard') && gap.score != null && (
         <section>
-          <h3 className="mb-1 font-semibold text-gray-900 dark:text-gray-100">Research gap</h3>
+          <h3 className="mb-1 font-semibold text-gray-900 dark:text-gray-100">Research gap (within this corpus)</h3>
           <p className="text-gray-700 dark:text-gray-300">
-            Gap score {fmt(gap.score, 2)} · {gap.status === 'high_potential_candidate' ? 'High-potential candidate' : 'Candidate gap'}
+            Heuristic gap score {fmt(gap.score, 2)} · {gap.status === 'high_potential_candidate' ? 'High-potential candidate' : 'Candidate gap'}
           </p>
           {gap.explanation && <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">{gap.explanation}</p>}
         </section>

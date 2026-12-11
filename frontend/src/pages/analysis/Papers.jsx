@@ -6,6 +6,17 @@ import { useAnalysisSection } from '../../hooks/useAnalysisSection'
 import { useDebounce } from '../../hooks/useDebounce'
 import { humanize } from '../../utils/format'
 
+const YEAR_SOURCE_LABEL = {
+  manual: 'entered by user',
+  citation_header: 'publication notice',
+  arxiv_id: 'arXiv identifier',
+  text_regex: 'text scan (low confidence)',
+  pdf_creation_date: 'PDF file date (not publication date)',
+  metadata: 'PDF metadata (low confidence)',
+  estimated: 'estimated',
+}
+const LOW_CONFIDENCE = new Set(['text_regex', 'pdf_creation_date', 'metadata', 'estimated'])
+
 export default function Papers() {
   const { analysisId } = useOutletContext()
   const resource = useAnalysisSection(analysisId, 'papers')
@@ -64,7 +75,12 @@ function PaperItem({ p }) {
           <div>
             <dt className="label">Year</dt>
             <dd className="text-gray-900 dark:text-gray-100">
-              {p.year ?? 'Unknown'} {p.year_source && <Badge className="ml-1">{humanize(p.year_source)}</Badge>}
+              {p.year ?? 'Unknown'}{' '}
+              {p.year_source && (
+                <Badge className="ml-1" tone={LOW_CONFIDENCE.has(p.year_source) || p.year_estimated ? 'warning' : 'neutral'}>
+                  {YEAR_SOURCE_LABEL[p.year_source] || humanize(p.year_source)}
+                </Badge>
+              )}
             </dd>
           </div>
           {p.authors?.length > 0 && (

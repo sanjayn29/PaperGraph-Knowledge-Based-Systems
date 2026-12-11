@@ -1,10 +1,10 @@
 import { render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { invalidate, useResource } from '../hooks/useResource'
+import { MAX_CACHE_ENTRIES, cacheSize, invalidate, setCached, useResource } from '../hooks/useResource'
 
 function Probe({ k, fetcher }) {
-  const { data, loading } = useResource(k, fetcher)
-  return <div>{loading ? 'loading' : data}</div>
+  const { data, loading, error } = useResource(k, fetcher)
+  return <div>{loading ? 'loading' : error ? 'error' : data}</div>
 }
 
 describe('useResource cache', () => {
@@ -30,5 +30,23 @@ describe('useResource cache', () => {
     await waitFor(() => expect(screen.getByText('A')).toBeInTheDocument())
     expect(screen.getByText('B')).toBeInTheDocument()
     invalidate('k:')
+  })
+
+  it('does not keep failures: a remount retries the request', async () => {
+    const fetcher = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue('recovered')
+    const first = render(<Probe k="e:1" fetcher={fetcher} />)
+    await screen.findByText('error')
+    first.unmount()
+    render(<Probe k="e:1" fetcher={fetcher} />)
+    await screen.findByText('recovered')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    invalidate('e:')
+  })
+
+  it('bounds the cache size (least recently used entries are evicted)', () => {
+    invalidate('')
+    for (let i = 0; i < MAX_CACHE_ENTRIES + 15; i += 1) setCached(`lru:${i}`, i)
+    expect(cacheSize()).toBe(MAX_CACHE_ENTRIES)
+    invalidate('')
   })
 })

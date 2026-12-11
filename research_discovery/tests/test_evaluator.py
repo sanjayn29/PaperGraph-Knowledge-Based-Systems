@@ -168,10 +168,15 @@ def test_compute_metrics_recall_and_hits_at_k():
     assert result["recall_at_k"]["recall@10"] == 0.4
     assert result["recall_at_k"]["recall@50"] == 1.0
     assert result["recall_at_k"]["recall@100"] == 1.0
-    assert result["hits_at_k"]["hits@10"] == 1.0
-    assert result["hits_at_k"]["hits@50"] == 1.0
-    assert result["hits_at_k"]["hits@100"] == 1.0
+    # Only 8 negatives: Hits@K (OGB definition) is undefined for K > 8.
+    assert result["hits_at_k"]["hits@10"] is None
+    assert result["hits_at_k"]["hits@50"] is None
     assert "mrr" not in result
+
+    # Hits@3: 3rd-highest negative is 0.60 → P0 (0.90) and P1 (0.70) beat it: 2/5.
+    small_k = compute_metrics(predictions, positives, k_values=[3])
+    assert small_k["hits_at_k"]["hits@3"] == 0.4
+    assert small_k["constant_scores"] is False
 
 
 def test_compute_metrics_recall_and_hits_edge_cases():
@@ -189,7 +194,8 @@ def test_compute_metrics_recall_and_hits_edge_cases():
     result = compute_metrics(predictions, positives, k_values=[10])
 
     assert result["recall_at_k"]["recall@10"] == 1.0
-    assert result["hits_at_k"]["hits@10"] == 1.0
+    assert result["hits_at_k"]["hits@10"] is None  # only 2 negatives
+    assert compute_metrics(predictions, positives, k_values=[2])["hits_at_k"]["hits@2"] == 1.0
 
     no_positive_result = compute_metrics(predictions, set())
     assert no_positive_result["sufficient_data"] is False
@@ -211,13 +217,26 @@ def test_evaluation_variants_share_pairs_and_labels():
             semantic_scores=semantic_scores,
             setgn_scores=setgn_scores,
         )
-        for variant in ("full", "graph_only", "semantic_only")
+        for variant in ("se_tgn_only", "graph_only", "semantic_only")
     }
 
     assert all(result["sufficient_data"] for result in results.values())
     assert {result["n_positive"] for result in results.values()} == {3}
     assert {result["n_negative"] for result in results.values()} == {3}
     assert {result["n_total"] for result in results.values()} == {6}
+
+
+def test_constant_scores_are_flagged():
+    predictions = {(f"P{i}", "x"): 0.5 for i in range(4)} | {(f"N{i}", "x"): 0.5 for i in range(4)}
+    positives = {(f"P{i}", "x") for i in range(4)}
+    result = compute_metrics(predictions, positives, k_values=[2])
+    assert result["constant_scores"] is True
+    assert result["auc"] == 0.5
+
+
+def test_full_variant_name_is_retired():
+    with pytest.raises(ValueError, match="Unsupported evaluation variant"):
+        run_evaluation_variant(variant="full", all_pairs=[], test_positives=set(), graph_scores={})
 
 
 def test_unsupported_se_tgn_ablation_is_rejected():

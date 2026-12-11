@@ -7,7 +7,15 @@ import { useAnalysisSection } from '../../hooks/useAnalysisSection'
 import { humanize } from '../../utils/format'
 
 // Fixed colour slot per model (identity), independent of which models are present.
-const MODEL_SLOTS = { Random: 1, 'Static Graph': 2, 'Semantic-only': 3, 'Independent GCN': 4, 'SE-TGN': 5 }
+const MODEL_SLOTS = {
+  Random: 1,
+  'Static Graph': 2,
+  'Semantic-only': 3,
+  'Independent GCN': 4,
+  'SE-TGN': 5,
+  'Common Neighbours': 6,
+  'PaperGraph Ranking': 7,
+}
 const modelColor = (name) => `var(--series-${MODEL_SLOTS[name] || 6})`
 
 export default function Evaluation() {
@@ -46,7 +54,12 @@ function Body({ ev }) {
     r: m.recall_at_k?.[`recall@${k}`],
     h: m.hits_at_k?.[`hits@${k}`],
     n: m.ndcg_at_k?.[`ndcg@${k}`],
-    note: m.sufficient_data ? '' : m.message || 'Insufficient data',
+    note: m.sufficient_data
+      ? m.constant_scores
+        ? 'Constant scores — ranking metrics reflect tie order only'
+        : ''
+      : m.message || 'Insufficient data',
+    valid: Boolean(m.sufficient_data) && !m.constant_scores,
   })
   const rows = baselines.map(([name, m]) => metricRow(name, m))
   const available = baselines.filter(([, m]) => m.sufficient_data)
@@ -57,7 +70,11 @@ function Body({ ev }) {
     [`Recall@${k}`, 'r'],
     [`Hits@${k}`, 'h'],
     [`NDCG@${k}`, 'n'],
-  ].map(([label, key]) => Object.fromEntries([['metric', label], ...rows.filter((r) => r.note === '').map((r) => [r.name, r[key]])]))
+  ].map(([label, key]) => Object.fromEntries([['metric', label], ...rows.filter((r) => r.valid).map((r) => [r.name, r[key] ?? 0])]))
+  const chartModels = available.filter(([, m]) => !m.constant_scores)
+  const positiveRate = ev.test_positives && ev.test_negatives != null
+    ? ev.test_positives / (ev.test_positives + ev.test_negatives)
+    : null
 
   return (
     <div className="space-y-6">
@@ -65,7 +82,11 @@ function Body({ ev }) {
         <StatTile label="Train events" value={ev.train_events} />
         <StatTile label="Validation events" value={ev.val_events} />
         <StatTile label="Test events" value={ev.test_events} />
-        <StatTile label="Test positives" value={ev.test_positives} hint={`${ev.test_negatives ?? '—'} negatives`} />
+        <StatTile
+          label="Test positives"
+          value={ev.test_positives}
+          hint={`${ev.test_negatives ?? '—'} negatives${positiveRate != null ? ` · random AP ≈ ${positiveRate.toFixed(3)}` : ''}`}
+        />
       </div>
 
       {kValues.length > 1 && (
@@ -73,7 +94,10 @@ function Body({ ev }) {
       )}
 
       <Card>
-        <CardHeader title="Baseline comparison" description="Held-out test period of a year-based chronological split" />
+        <CardHeader
+          title="Baseline comparison"
+          description="New concept pairs in the held-out test years; every method uses pre-test data only. Hits@K = share of positives scored above the K-th best negative."
+        />
         <div className="overflow-x-auto">
           <table className="w-full min-w-[720px] text-left text-sm">
             <thead className="text-xs text-gray-500 dark:text-gray-400">
@@ -92,12 +116,12 @@ function Body({ ev }) {
                     <span className="inline-flex items-center gap-2">
                       <span className="h-2.5 w-2.5 rounded-full" style={{ background: modelColor(r.name) }} aria-hidden />
                       {r.name}
-                      {r.name === 'SE-TGN' && <Star className="h-3.5 w-3.5 text-amber-500" aria-label="primary model" />}
+                      {r.name === 'PaperGraph Ranking' && <Star className="h-3.5 w-3.5 text-amber-500" aria-label="ranking used by the app" />}
                     </span>
                   </td>
                   {[r.auc, r.ap, r.p, r.r, r.h, r.n].map((v, i) => (
                     <td key={i} className="px-4 py-2 tabular-nums text-gray-700 dark:text-gray-300">
-                      {r.note ? '–' : f4(v)}
+                      {r.valid ? f4(v) : '–'}
                     </td>
                   ))}
                   <td className="px-4 py-2 text-xs text-gray-500 dark:text-gray-400">{r.note}</td>
@@ -108,13 +132,13 @@ function Body({ ev }) {
         </div>
       </Card>
 
-      {available.length > 0 && (
+      {chartModels.length > 0 && (
         <GroupedBarChart
           title="Metric comparison"
           description="Higher is better for every metric"
           data={chartData}
           xKey="metric"
-          series={available.map(([name]) => ({ key: name, label: name, color: modelColor(name) }))}
+          series={chartModels.map(([name]) => ({ key: name, label: name, color: modelColor(name) }))}
           valueFormat={(v) => Number(v).toFixed(2)}
         />
       )}
@@ -152,10 +176,10 @@ function Body({ ev }) {
 
       {ev.evaluation_protocol && <p className="text-xs text-gray-500 dark:text-gray-400">Protocol: {ev.evaluation_protocol}</p>}
       <Disclaimer title="Evaluation honesty note">
-        Metrics are computed on the held-out <em>test</em> papers from a year-based temporal split; model state is built from the chronological
-        training prefix only, so test events never update model memory before prediction. With only 5–10 uploaded PDFs the test set is very small, so
-        AUC and AP have very high variance and should not be interpreted as stable performance estimates. This evaluation demonstrates the methodology;
-        it does not claim validated performance. Software test counts are separate from predictive model metrics.
+        Metrics are computed on concept pairs that first appear in the held-out <em>test</em> years of a year-based split. The vocabulary and every
+        model or baseline use only earlier papers, and pairs already seen before the test period are excluded, so recurring pairs are not rewarded.
+        With only 5–10 uploaded PDFs the test set is very small: AUC and AP have very high variance and are not stable performance estimates. A model
+        only counts as better if it beats the simple baselines on the same pairs. Software test counts are separate from predictive model metrics.
       </Disclaimer>
     </div>
   )

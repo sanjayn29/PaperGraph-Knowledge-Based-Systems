@@ -33,7 +33,12 @@ class UploadedFileInfo(BaseModel):
     size: int
     detected_year: Optional[int]
     year_source: str
-    year: int
+    year_confidence: str = "none"
+    year_edited: bool = False
+    year: Optional[int]
+    page_count: int = 0
+    looks_like_research: bool = True
+    research_signals: list[str] = []
     preview: PaperPreview
 
 
@@ -90,6 +95,12 @@ class FeedbackRequest(BaseModel):
     feedback_type: Literal["interesting", "highly_relevant", "not_relevant", "saved"]
 
 
+class FeedbackRemoveRequest(BaseModel):
+    candidate_id: str = Field(..., max_length=64)
+    concept_a: str = Field(..., max_length=300)
+    concept_b: str = Field(..., max_length=300)
+
+
 # ── Assistant ────────────────────────────────────────────────
 
 
@@ -105,7 +116,11 @@ class AssistantRequest(BaseModel):
 
 class AssistantResponse(BaseModel):
     reply: str
+    source: str = "rule_based"  # gemini | rule_based | insufficient_evidence
+    model: Optional[str] = None
+    llm_used: bool = False
     llm_available: bool
+    evidence_paper_ids: list[str] = Field(default_factory=list)
 
 
 # Results are deeply nested, versioned history records; their sections are

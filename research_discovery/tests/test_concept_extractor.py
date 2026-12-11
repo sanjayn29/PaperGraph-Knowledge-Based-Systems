@@ -54,7 +54,7 @@ def test_preserves_acronyms_and_technical_single_words():
 
     concepts = extract_concepts_from_paper(paper)
 
-    assert {"BERT", "SBERT", "GraphRAG", "Self-RAG", "Attention", "Embeddings"} <= set(concepts)
+    assert {"BERT", "SBERT", "GraphRAG", "Self-RAG", "Attention", "Embedding"} <= set(concepts)
     assert not {"Finally", "English", "Here", "This"} & set(concepts)
 
 
@@ -121,3 +121,101 @@ def test_rejects_observed_venue_and_malformed_pdf_terms():
         "Neural Information Processing Systems", "See Section",
         "Computer Science", "Experiments We",
     } & set(concepts)
+
+# ─────────────────────────────────────────────────────────────
+# Regression tests for audit findings BUG-05/06/07/08, HAL-22, CQ-09
+# ─────────────────────────────────────────────────────────────
+
+from services.concept_extractor import _is_candidate, extract_all_concepts  # noqa: E402
+from utils.text_utils import SYNONYM_MAP, normalize_concept  # noqa: E402
+
+
+def test_venue_and_location_acronym_phrases_are_rejected():
+    for phrase in ("IEEE Transactions", "ACM Computing Surveys", "GPU Cluster Usa"):
+        assert _is_candidate(phrase) is False, phrase
+
+
+def test_modifier_only_terms_are_rejected_but_phrases_kept():
+    for phrase in ("AI-Generated", "AI-Driven", "Inter-Agent", "Cross-Agent", "Data-Driven"):
+        assert _is_candidate(phrase) is False, phrase
+    assert _is_candidate("Multi-Agent System") is True
+
+
+def test_normalisation_merges_trivial_variants():
+    assert normalize_concept("With Large Language Model") == "Large Language Model"
+    assert normalize_concept("End-Users") == normalize_concept("End-User") == "End-User"
+    assert normalize_concept("LLMs") == "Large Language Model"
+    assert normalize_concept("Why") == ""
+
+
+def test_acronyms_are_preserved():
+    assert normalize_concept("SE-TGN") == "SE-TGN"
+    assert normalize_concept("Ai-Generated") == "AI-Generated"
+    assert normalize_concept("NLP") == "Natural Language Processing"
+    assert normalize_concept("GraphRAG") == "GraphRAG"
+
+
+def test_synonym_map_has_no_duplicate_keys():
+    import ast
+    import inspect
+    import utils.text_utils as tu
+
+    tree = ast.parse(inspect.getsource(tu))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "SYNONYM_MAP":
+            keys = [k.value for k in node.value.keys]
+            assert len(keys) == len(set(keys))
+    assert SYNONYM_MAP["large language models"] == "Large Language Model"
+
+
+def test_top_n_selection_covers_every_paper():
+    def paper(i, words):
+        body = "\n".join(f"{w} Topic Analysis Method {w} Topic" for w in words)
+        return {"paper_id": f"p{i}", "title": "", "abstract": "", "full_text": body}
+
+    papers = [
+        paper(i, [f"{chr(65 + i)}{chr(97 + j)}xyz Signal" for j in range(26)])
+        for i in range(5)
+    ]
+    for p in papers:
+        p["full_text"] = p["full_text"].replace("xyz", "lorem")
+    _, mapping = extract_all_concepts(papers, top_n=20)
+    per_paper = [len(p["concepts"]) for p in papers]
+    assert len(mapping) <= 20
+    assert min(per_paper) >= 3, per_paper  # was [40, 40, 0, 0, 0] before the fix
+
+
+def test_term_frequencies_are_recorded():
+    paper = {
+        "paper_id": "p1",
+        "title": "Knowledge Graph Completion",
+        "abstract": "",
+        "full_text": "Knowledge Graph Completion is hard.\nKnowledge Graph Completion again.",
+    }
+    extract_all_concepts([paper], top_n=None)
+    assert paper["concept_frequencies"]["Knowledge Graph Completion"] == 3
+
+
+# ── All-caps heading words and hyphen fragments (E2E finding) ────────────────
+
+def test_wordlike_caps_are_normalised_as_words_not_acronyms():
+    assert normalize_concept("REASONING") == "Reasoning"
+    assert normalize_concept("AGENTS") == "Agent"
+    # real acronyms keep their capitals
+    assert normalize_concept("BERT") == "BERT"
+    assert normalize_concept("LIME") == "LIME"
+    assert normalize_concept("SE-TGN") == "SE-TGN"
+
+
+def test_hyphen_fragments_are_rejected():
+    assert normalize_concept("To-End") == ""
+    assert normalize_concept("End-to-End") == "End-To-End"
+
+
+def test_heading_word_in_caps_is_not_accepted_as_acronym():
+    from utils.text_utils import is_wordlike_caps
+    assert is_wordlike_caps("SECURITY")
+    assert is_wordlike_caps("ARCHITECTURE")
+    assert not is_wordlike_caps("GPT")
+    assert not is_wordlike_caps("ROUGE")
+    assert not is_wordlike_caps("CNNS")

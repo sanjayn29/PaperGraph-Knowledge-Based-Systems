@@ -20,8 +20,16 @@ export default function Insights() {
 function InsightsBody({ data, analysisId }) {
   const f = data.final_result
   if (!f || !Object.keys(f).length) return <EmptyState icon={Lightbulb} title="No final result generated" />
-  const hasCref = data.llm_available && f.novelty != null
-  const generatedBy = hasCref ? 'Model-generated (Gemini GIC)' : 'Graph-analysis template (LLM not used)'
+  const source = f.source || (f.novelty != null ? 'gemini' : 'template')
+  const hasCref = f.novelty != null
+  const generatedBy =
+    source === 'gemini'
+      ? 'Model-generated (Gemini GIC)'
+      : source === 'gemini_cref+template'
+        ? 'Template (GIC output rejected)'
+        : 'Template from measured graph signals (no LLM)'
+  const rejected = f.rejected_supporting_papers || []
+  const unverified = f.unverified_citations || []
 
   return (
     <div className="space-y-6">
@@ -30,8 +38,9 @@ function InsightsBody({ data, analysisId }) {
           <div className="label mb-1.5">Top candidate connection</div>
           <h2 className="text-2xl font-semibold tracking-tight text-gray-900 dark:text-gray-50">{f.connection}</h2>
           <p className="mt-1.5 text-sm text-gray-500 dark:text-gray-400">
-            Candidate research direction identified through SE-TGN temporal link prediction
-            {data.llm_available ? ' and CREF/GIC LLM evaluation' : ' (LLM evaluation not available)'}.
+            Highest-ranked candidate by an uncalibrated ranking score
+            {f.signals_used?.length ? ` (signals: ${f.signals_used.join(', ')})` : ''}
+            {hasCref ? ', then reviewed with the CREF/GIC LLM rubric' : ' — no LLM review was used'}.
           </p>
           {data.provenance && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -76,6 +85,18 @@ function InsightsBody({ data, analysisId }) {
               <p className="border-l-2 border-violet-400 pl-3 text-sm leading-relaxed text-gray-700 dark:text-gray-300">{f.hypothesis}</p>
             </Section>
           )}
+          {(rejected.length > 0 || unverified.length > 0) && (
+            <Section icon={ShieldAlert} title="Citation check" tag="Automatic">
+              <ul className="list-disc space-y-1 pl-5 text-sm text-gray-700 dark:text-gray-300">
+                {rejected.length > 0 && (
+                  <li>Removed supporting papers not in this corpus: {rejected.join(', ')}</li>
+                )}
+                {unverified.length > 0 && (
+                  <li>Paper IDs cited in the text that do not exist in this corpus: {unverified.join(', ')}</li>
+                )}
+              </ul>
+            </Section>
+          )}
           {f.limitations && (
             <Section icon={ShieldAlert} title="Limitations">
               <p className="text-sm leading-relaxed text-gray-700 dark:text-gray-300">{f.limitations}</p>
@@ -85,7 +106,10 @@ function InsightsBody({ data, analysisId }) {
 
         <div className="space-y-6">
           <Card>
-            <CardHeader title="CREF evaluation scores" description="Gemini rubric, 1–5 per dimension" />
+            <CardHeader
+              title="CREF evaluation scores"
+              description={`LLM rubric, 1–5 per dimension, relative to the uploaded papers${f.model ? ` · ${f.model}` : ''}`}
+            />
             <CardBody className="space-y-3">
               {hasCref ? (
                 <>
@@ -101,14 +125,16 @@ function InsightsBody({ data, analysisId }) {
                 </>
               ) : (
                 <p className="text-sm text-gray-500 dark:text-gray-400">
-                  CREF scores are not available — LLM evaluation was inactive for this analysis (set GEMINI_API_KEY on the backend to enable it).
+                  {data.llm_available
+                    ? 'CREF scores are not available — the LLM response was missing or failed validation for this analysis.'
+                    : 'CREF scores are not available — LLM evaluation was inactive for this analysis (set GEMINI_API_KEY on the backend to enable it).'}
                 </p>
               )}
             </CardBody>
           </Card>
 
           <Card>
-            <CardHeader title="Supporting papers" icon={BookOpenCheck} description="Corpus papers mentioning either concept" />
+            <CardHeader title="Supporting papers" icon={BookOpenCheck} description="Corpus papers (IDs checked against this analysis)" />
             <CardBody>
               {data.supporting_papers.length ? (
                 <ul className="space-y-2">

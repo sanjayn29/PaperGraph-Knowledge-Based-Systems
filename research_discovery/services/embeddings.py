@@ -3,93 +3,95 @@ embeddings.py
 ─────────────
 Sentence-transformer embeddings for PaperGraph.
 
-Loads the lightweight `all-MiniLM-L6-v2` model (384-dim) and produces:
-- Per-paper embeddings from title + abstract
-- Per-concept embeddings from the concept string itself
+Loads `all-MiniLM-L6-v2` (384-dim) and embeds concept strings. Paper-level
+events use the mean of a paper's concept embeddings (see temporal_graph.py);
+there is no separate per-paper title/abstract embedding.
 
-All embeddings are held in memory as numpy arrays — no vector DB, no disk
-persistence.
+Model loading is lazy, thread-safe and attempted at most once per process:
+``is_available()`` reports whether the model actually loaded (or is still
+untried), not merely whether the package is installed. ``warm_up()`` lets the
+API load the model at startup instead of inside the first analysis.
 
-Graceful degradation
---------------------
-If `sentence-transformers` is not installed, all functions return None and
-a warning is logged. The rest of the pipeline continues using only graph
-metrics (semantic_similarity will be 0.0 for all pairs in that case).
+If the model is unavailable, embedding functions return {} and the pipeline
+excludes the semantic signal (it is never replaced by zeros in the ranking).
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Optional
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# ─────────────────────────────────────────────────────────────
-# Optional sentence-transformers import
-# ─────────────────────────────────────────────────────────────
 try:
     from sentence_transformers import SentenceTransformer
 
     _ST_AVAILABLE = True
-except ImportError:
+except ImportError:  # pragma: no cover - depends on the environment
     _ST_AVAILABLE = False
-    logger.warning(
-        "sentence-transformers not installed — semantic similarity will be disabled. "
-        "Install with: pip install sentence-transformers"
-    )
+    logger.warning("sentence-transformers not installed — semantic similarity disabled.")
 
 _MODEL_NAME = "all-MiniLM-L6-v2"
 _model: Optional["SentenceTransformer"] = None  # type: ignore[type-arg]
+_load_failed: Optional[str] = None
+_LOAD_LOCK = threading.Lock()
+_ENCODE_LOCK = threading.Lock()
 
 
 def get_model() -> Optional["SentenceTransformer"]:  # type: ignore[type-arg]
-    """
-    Lazily load and cache the sentence-transformer model.
-    Returns None if sentence-transformers is unavailable.
-    """
-    global _model
-    if not _ST_AVAILABLE:
+    """Load (once, thread-safely) and return the model, or None if unavailable."""
+    global _model, _load_failed
+    if not _ST_AVAILABLE or _load_failed:
         return None
-    if _model is None:
-        logger.info("Loading embedding model '%s' …", _MODEL_NAME)
-        try:
-            _model = SentenceTransformer(_MODEL_NAME)
-            logger.info("Embedding model loaded.")
-        except Exception as exc:
-            logger.warning("Failed to load embedding model: %s", exc)
-            return None
+    if _model is not None:
+        return _model
+    with _LOAD_LOCK:
+        if _model is None and not _load_failed:
+            logger.info("Loading embedding model '%s' …", _MODEL_NAME)
+            try:
+                _model = SentenceTransformer(_MODEL_NAME)
+                logger.info("Embedding model loaded.")
+            except Exception as exc:
+                _load_failed = str(exc)
+                logger.warning("Failed to load embedding model: %s", exc)
     return _model
 
 
+def warm_up() -> bool:
+    """Load the model now (e.g. at API startup). Returns availability."""
+    return get_model() is not None
 
 
 def embed_concepts(concepts: list[str]) -> dict[str, np.ndarray]:
-    """
-    Compute a 384-dim embedding for each concept string.
-
-    Returns
-    -------
-    dict mapping concept_name → np.ndarray of shape (384,)
-    Empty dict if the model is unavailable.
-    """
+    """384-dim embedding per concept string; {} if the model is unavailable."""
     model = get_model()
-    if model is None:
+    if model is None or not concepts:
         return {}
-
-    if not concepts:
-        return {}
-
     try:
-        embeddings = model.encode(concepts, show_progress_bar=False, convert_to_numpy=True)
+        with _ENCODE_LOCK:
+            embeddings = model.encode(list(concepts), show_progress_bar=False, convert_to_numpy=True)
         return {concept: emb for concept, emb in zip(concepts, embeddings)}
     except Exception as exc:
         logger.warning("Concept embedding failed: %s", exc)
         return {}
 
 
-
 def is_available() -> bool:
-    """Return True if sentence-transformers is installed and the model can be loaded."""
-    return _ST_AVAILABLE
+    """
+    True if the package is installed and the model has not failed to load.
+    (Before the first load attempt this is optimistic; call warm_up() to know.)
+    """
+    return _ST_AVAILABLE and not _load_failed
+
+
+def status() -> dict:
+    """Detailed status for the API."""
+    return {
+        "installed": _ST_AVAILABLE,
+        "loaded": _model is not None,
+        "load_error": _load_failed,
+        "model": _MODEL_NAME,
+    }

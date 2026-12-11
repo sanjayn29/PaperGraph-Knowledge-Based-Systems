@@ -3,13 +3,25 @@ provenance.py
 ─────────────
 Evidence & Provenance Tracking Engine for PaperGraph.
 
-Ensures every recommendation, research gap, and generated insight is fully
-traceable to concrete papers, extracted concepts, graph topology, and model metrics.
+Links every candidate to the uploaded papers that mention its concepts, the
+graph topology, temporal events and the model signals that were used.
+
+Evidence excerpts are copied verbatim from the extracted text (at most 300
+characters) and only when the concept actually occurs in that sentence; each
+supporting paper carries ``excerpt_verified``. Set PAPERGRAPH_STORE_EXCERPTS=0
+to omit excerpts.
+
+Evidence strength describes how much the *corpus* says about the pair, using
+only paper/graph evidence (never the model's own candidate score):
+  HIGH         both concepts co-occur in ≥ 2 papers
+  MEDIUM       they co-occur in 1 paper, or they share a neighbouring concept
+  EXPLORATORY  no co-occurrence and no shared neighbour
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Optional
 import networkx as nx
@@ -17,15 +29,52 @@ import networkx as nx
 logger = logging.getLogger(__name__)
 
 
+_NO_EVIDENCE = "Evidence not available from extracted corpus."
+_EXCERPT_LIMIT = 300
+
+
+def _store_excerpts() -> bool:
+    return os.getenv("PAPERGRAPH_STORE_EXCERPTS", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def _concept_pattern(concept: str) -> re.Pattern:
+    # Match the concept or its simple plural, case-insensitively, on word boundaries.
+    words = [re.escape(w) for w in re.split(r"[\s\-]+", concept.strip()) if w]
+    body = r"[\s\-]+".join(words)
+    return re.compile(rf"(?<![A-Za-z0-9]){body}(?:e?s)?(?![A-Za-z0-9])", re.IGNORECASE)
+
+
 def _evidence_excerpt(paper: dict, concepts: list[str]) -> str:
-    """Return an actual extracted-text snippet or an explicit absence marker."""
+    """Verbatim sentence (≤300 chars) that mentions a concept, or an explicit absence marker."""
     text = str(paper.get("full_text", ""))
-    if not text:
-        return "Evidence not available from extracted corpus."
-    for segment in re.split(r"(?<=[.!?])\s+|\n+", text):
-        if any(concept.lower() in segment.lower() for concept in concepts):
-            return re.sub(r"\s+", " ", segment).strip()[:400]
-    return "Evidence not available from extracted corpus."
+    if not text or not _store_excerpts():
+        return _NO_EVIDENCE
+    patterns = [_concept_pattern(c) for c in concepts if c]
+    sentences = re.split(r"(?<=[.!?])\s+|\n{2,}", text)
+    # Prefer a sentence mentioning every concept, then any concept.
+    for need_all in (True, False):
+        for segment in sentences:
+            flat = re.sub(r"\s+", " ", segment).strip()
+            hits = [bool(p.search(flat)) for p in patterns]
+            if (all(hits) if need_all else any(hits)) and flat:
+                return flat[:_EXCERPT_LIMIT]
+    return _NO_EVIDENCE
+
+
+def verify_excerpt(excerpt: str, full_text: str) -> bool:
+    """True if the excerpt occurs verbatim (whitespace-normalised) in the source text."""
+    if not excerpt or excerpt == _NO_EVIDENCE or not full_text:
+        return False
+    flat = re.sub(r"\s+", " ", full_text)
+    return excerpt.rstrip("…") in flat
+
+
+def _excerpt_fields(paper: dict, concepts: list[str]) -> dict:
+    excerpt = _evidence_excerpt(paper, concepts)
+    return {
+        "evidence_excerpt": excerpt,
+        "excerpt_verified": verify_excerpt(excerpt, str(paper.get("full_text", ""))),
+    }
 
 
 def build_candidate_provenance(
@@ -77,7 +126,7 @@ def build_candidate_provenance(
                 "authors": p.get("authors", []),
                 "evidence_type": "direct_cooccurrence",
                 "matched_concepts": [ca, cb],
-                "evidence_excerpt": _evidence_excerpt(p, [ca, cb]),
+                **_excerpt_fields(p, [ca, cb]),
             })
         elif has_a:
             ca_papers.append(title)
@@ -88,7 +137,7 @@ def build_candidate_provenance(
                 "authors": p.get("authors", []),
                 "evidence_type": "concept_a_context",
                 "matched_concepts": [ca],
-                "evidence_excerpt": _evidence_excerpt(p, [ca]),
+                **_excerpt_fields(p, [ca]),
             })
         elif has_b:
             cb_papers.append(title)
@@ -99,7 +148,7 @@ def build_candidate_provenance(
                 "authors": p.get("authors", []),
                 "evidence_type": "concept_b_context",
                 "matched_concepts": [cb],
-                "evidence_excerpt": _evidence_excerpt(p, [cb]),
+                **_excerpt_fields(p, [cb]),
             })
 
     # 2. Graph topology evidence
@@ -160,11 +209,15 @@ def build_candidate_provenance(
 
     # 4. Model scores summary
     model_scores: dict = {
-        "candidate_score": candidate.get("candidate_score", 0.0),
-        "semantic_similarity": candidate.get("semantic_similarity", 0.0),
-        "graph_score": candidate.get("graph_score", 0.0),
+        "candidate_score": candidate.get("candidate_score"),
+        "score_type": candidate.get("score_type", "uncalibrated_ranking_score"),
+        "semantic_similarity": candidate.get("semantic_similarity"),
+        "graph_score": candidate.get("graph_score"),
         "setgn_score": candidate.get("setgn_score"),
+        "setgn_used_in_ranking": bool(candidate.get("setgn_active")),
         "gnn_score": candidate.get("gnn_score"),
+        "gnn_used_in_ranking": bool(candidate.get("gnn_active")),
+        "signals_used": candidate.get("signals_used", []),
     }
 
     # Match research gap score if available
@@ -177,13 +230,19 @@ def build_candidate_provenance(
     if gap_info:
         model_scores["research_gap_score"] = gap_info.get("gap_score")
 
-    # 5. Assess evidence strength
-    if direct_papers and candidate.get("candidate_score", 0) >= 0.70:
+    # 5. Evidence strength from corpus evidence only (not from model scores)
+    if len(direct_papers) >= 2:
         strength = "HIGH"
-    elif len(supporting_papers) >= 2 or candidate.get("semantic_similarity", 0) >= 0.65:
+        basis = f"Both concepts co-occur in {len(direct_papers)} uploaded papers."
+    elif len(direct_papers) == 1:
         strength = "MEDIUM"
+        basis = "Both concepts co-occur in 1 uploaded paper."
+    elif graph_evidence["common_neighbors"]:
+        strength = "MEDIUM"
+        basis = "No co-occurrence, but the concepts share neighbouring concepts in the graph."
     else:
         strength = "EXPLORATORY"
+        basis = "No co-occurrence and no shared neighbouring concept in the uploaded papers."
 
     # 6. Traceability narrative summary
     narrative_points = []
@@ -205,25 +264,27 @@ def build_candidate_provenance(
             f"Bridged via common concepts: {', '.join(graph_evidence['common_neighbors'][:3])}"
         )
 
-    if candidate.get("setgn_score") is not None:
+    if candidate.get("setgn_active") and candidate.get("setgn_score") is not None:
         narrative_points.append(
-            f"SE-TGN temporal link model score: {candidate['setgn_score']:.3f}"
+            f"SE-TGN temporal score (validated, uncalibrated): {candidate['setgn_score']:.3f}"
         )
 
-    narrative_points.append(
-        f"Semantic embedding compatibility: {candidate.get('semantic_similarity', 0.0):.3f}"
-    )
+    if candidate.get("semantic_similarity") is not None:
+        narrative_points.append(
+            f"Semantic embedding similarity: {candidate['semantic_similarity']:.3f}"
+        )
 
     return {
         "candidate": f"{ca} + {cb}",
         "concept_a": ca,
         "concept_b": cb,
         "evidence_strength": strength,
+        "evidence_basis": basis,
         "supporting_papers": supporting_papers,
         "graph_evidence": graph_evidence,
         "temporal_evidence": temporal_evidence,
         "semantic_evidence": {
-            "similarity": candidate.get("semantic_similarity", 0.0),
+            "similarity": candidate.get("semantic_similarity"),
             "embedding_dimension": 384,
             "metric": "Cosine Similarity",
         },

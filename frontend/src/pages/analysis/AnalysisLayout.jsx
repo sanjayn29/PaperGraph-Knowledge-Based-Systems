@@ -85,8 +85,8 @@ function Header({ o }) {
         </div>
         <div className="flex flex-wrap gap-1.5">
           <Badge tone="brand">{o.analysis_mode}</Badge>
-          <Badge tone={o.llm_available ? 'success' : 'warning'} icon={Bot}>
-            LLM evaluation {o.llm_available ? 'active' : 'inactive'}
+          <Badge tone={o.llm_used ? 'success' : 'warning'} icon={Bot}>
+            {o.llm_used ? 'LLM evaluation used' : o.llm_available ? 'LLM configured — output not used' : 'LLM evaluation inactive'}
           </Badge>
           {!String(o.analysis_id).startsWith('analysis_unsaved_') && (
             <Badge tone="success" icon={Save}>

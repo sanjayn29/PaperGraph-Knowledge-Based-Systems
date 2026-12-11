@@ -163,8 +163,8 @@ function ModelInfo() {
   const s = data?.status
   const rows = s
     ? [
-        ['SE-TGN temporal model', s.se_tgn, s.se_tgn ? 'PyTorch available' : 'PyTorch not installed — graph + semantic fallback'],
-        ['Independent GCN baseline', s.gcn, s.gcn ? 'PyTorch Geometric available' : 'PyTorch Geometric not installed'],
+        ['SE-TGN temporal model', s.se_tgn, s.se_tgn ? 'PyTorch available — used in ranking only when validated' : 'PyTorch not installed — graph + semantic ranking'],
+        ['GCN link model', s.gcn, s.gcn ? 'PyTorch Geometric available — used in ranking only when validated' : 'PyTorch Geometric not installed'],
         ['Sentence embeddings', s.embeddings, 'all-MiniLM-L6-v2 (384-d)'],
         ['Gemini (CREF / GIC / assistant)', s.llm, s.llm ? s.llm_model : s.llm_label],
         ['Evaluation metrics', s.sklearn, 'scikit-learn'],

@@ -6,7 +6,8 @@
 connections between concepts found in a collection of research-paper PDFs. It
 extracts text and concepts, builds semantic and graph representations of the
 papers, ranks candidate relationships, and presents supporting evidence and
-research-oriented insights. It is a discovery aid: its recommendations are
+research-oriented insights. It is a discovery aid: its scores rank pairs but
+are not probabilities, and its recommendations are
 exploratory and do not prove scientific novelty or experimental validity.
 
 ### How the project is organized
@@ -48,9 +49,11 @@ research_discovery/
 4. It creates a NetworkX graph: concepts are nodes, and concepts found together
    in a paper are connected by weighted edges. Paper years are also used to
    create temporal events.
-5. The discovery flow ranks candidate connections using graph, semantic, and
-   temporal signals. SE-TGN is used when its optional dependencies are
-   available; lightweight graph analysis remains available as a fallback.
+5. SE-TGN and a GCN are trained, but each is used for ranking only if it
+   passes a validation gate (AUC ≥ 0.60 and better than common-neighbour and
+   semantic baselines). Candidates are ranked by one scoring module that
+   combines the active signals and stores the weights it used. The score is
+   an uncalibrated ranking score, not a probability.
 6. Extensions score possible research gaps, identify cross-domain connections,
    and attach provenance such as supporting papers and graph relationships.
 7. The LLM service can produce CREF rubric scores and GIC-style research
@@ -115,8 +118,9 @@ corpus, but it does not represent when those relationships appeared. The
 temporal graph turns paper co-occurrences into events ordered by publication
 year. SE-TGN can use that event sequence and temporal state for link
 prediction, which is useful for exploring possible future connections. The
-temporal model is optional; the system also has a lightweight graph-analysis
-path when the relevant neural dependencies are unavailable.
+temporal model is used only if it beats simple baselines on held-out
+data from the last year. On a small 2-year test corpus it did not (AUC 0.41),
+so the ranking fell back to graph + semantic signals, and the UI shows that.
 
 ### 6. How does the research-gap detector decide what to recommend?
 
@@ -153,7 +157,7 @@ established fact.
 ### 9. How does user feedback affect the results?
 
 **Sample answer:** A researcher can label recommendations as useful,
-high-value, irrelevant, or saved. The feedback service uses those preferences
+high-value, irrelevant, or saved (clicking the same rating again undoes it). The feedback service uses those preferences
 to rerank recommendations without retraining the temporal model. This gives
 the user a way to steer the current discovery experience, while keeping the
 original score available for comparison. Feedback is stored locally by the
@@ -161,12 +165,14 @@ application.
 
 ### 10. How do you evaluate the system, and what are its main limitations?
 
-**Sample answer:** The evaluator compares link-prediction approaches such as
-random, graph-based, optional GCN, and SE-TGN baselines using measures
-including AUC, average precision, precision/recall at K, Hits@10, and NDCG@10.
-For temporal evaluation, training events are separated chronologically from
-held-out test events, and test events do not update model memory before
-prediction. A key limitation is that the supplied corpus can be small, which
+**Sample answer:** The evaluator compares Random, Common-Neighbour,
+Static-Graph, Semantic, GCN (if validated), SE-TGN and the combined ranking
+using AUC, average precision, precision/recall at K, OGB-style Hits@K and
+NDCG@10. It needs at least four publication years. The vocabulary is built
+from training years only, candidates are pairs unseen before the test period,
+and positives are pairs that first appear in the test period, so there is no
+leakage from test data. If a method gives constant scores, the evaluator flags
+it. A key limitation is that the supplied corpus can be small, which
 makes extracted concepts and benchmark metrics sensitive to the selected
 papers. PDF text extraction and heuristic concept extraction can also miss
 context. I would improve this by evaluating on larger, curated datasets,

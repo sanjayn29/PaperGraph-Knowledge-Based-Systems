@@ -112,3 +112,39 @@ def test_provenance_marks_missing_extracted_text():
     assert provenance["supporting_papers"][0]["evidence_excerpt"] == (
         "Evidence not available from extracted corpus."
     )
+
+
+def test_evidence_strength_ignores_model_scores():
+    G = nx.Graph()
+    G.add_nodes_from(["A", "B"])
+    papers = [{"paper_id": "p1", "title": "P", "concepts": ["A"]},
+              {"paper_id": "p2", "title": "Q", "concepts": ["B"]}]
+    prov = build_candidate_provenance({"concept_a": "A", "concept_b": "B", "candidate_score": 0.99,
+                                       "semantic_similarity": 0.99}, G, papers)
+    assert prov["evidence_strength"] == "EXPLORATORY"
+
+
+def test_evidence_strength_high_requires_two_direct_papers():
+    G = nx.Graph()
+    G.add_edge("A", "B", weight=2)
+    papers = [{"paper_id": f"p{i}", "title": "T", "concepts": ["A", "B"]} for i in range(2)]
+    prov = build_candidate_provenance({"concept_a": "A", "concept_b": "B"}, G, papers)
+    assert prov["evidence_strength"] == "HIGH"
+
+
+def test_excerpts_are_verbatim_and_verified():
+    from services.provenance import verify_excerpt
+
+    text = "Intro line.\nWe combine Knowledge Graphs with retrieval. Another sentence."
+    papers = [{"paper_id": "p1", "title": "T", "concepts": ["Knowledge Graph"], "full_text": text}]
+    prov = build_candidate_provenance({"concept_a": "Knowledge Graph", "concept_b": "Z"}, nx.Graph(), papers)
+    item = prov["supporting_papers"][0]
+    assert item["excerpt_verified"] is True
+    assert "Knowledge Graphs" in item["evidence_excerpt"]
+    assert verify_excerpt("A fabricated sentence.", text) is False
+
+
+def test_unvalidated_setgn_is_not_cited_in_narrative():
+    prov = build_candidate_provenance({"concept_a": "A", "concept_b": "B", "setgn_score": 0.9,
+                                       "setgn_active": False}, nx.Graph(), [])
+    assert not any("SE-TGN" in p for p in prov["narrative_points"])

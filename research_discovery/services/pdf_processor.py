@@ -13,22 +13,38 @@ Output per paper follows the PaperGraph paper schema:
     "title": "...",
     "abstract": "...",
     "year": 2024,             ← int or None
-    "year_source": "metadata",← 'metadata'|'text_regex'|'estimated'|'manual'
-    "year_estimated": False,  ← True if year is not reliably known
+    "year_source": "...",     ← see YEAR_SOURCES
+    "year_confidence": "...", ← 'high' | 'low' | 'none'
+    "year_estimated": False,  ← True unless the year is user-confirmed or high confidence
     "authors": [...],
+    "content_sha256": "...",  ← hash of the file bytes (duplicate detection)
+    "page_count": 12,
+    "pages_processed": 12,
+    "research_signals": [...],← structural cues (abstract, references, …)
     "full_text": "...",
     "concepts": []            ← populated later by concept_extractor
 }
+
+Robustness (audit BUG-14/15/21/22, SEC-03):
+* PDFs are opened from memory; encrypted or structurally invalid files are rejected.
+* Text extraction stops after PAPERGRAPH_MAX_PDF_PAGES pages (default 60) or
+  PAPERGRAPH_PDF_TIMEOUT_SECONDS seconds (default 60); a warning is recorded.
+* Duplicate uploads are detected by content hash, not only by filename.
+* PDF metadata creation dates are the date a file was produced, not
+  necessarily the publication date: they are labelled 'pdf_creation_date'
+  with low confidence and the user is asked to verify them.
 """
 
 from __future__ import annotations
 
+import hashlib
+import html
 import logging
-import re
-import tempfile
 import os
+import re
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +61,76 @@ except ImportError:
         "PyMuPDF (fitz) is not installed. PDF processing will be unavailable. "
         "Install with: pip install PyMuPDF"
     )
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+MAX_PDF_PAGES = _int_env("PAPERGRAPH_MAX_PDF_PAGES", 60)
+PDF_TIMEOUT_SECONDS = _int_env("PAPERGRAPH_PDF_TIMEOUT_SECONDS", 60)
+
+# source → confidence. 'manual' means the user confirmed or corrected the year.
+YEAR_SOURCES: dict[str, str] = {
+    "manual": "high",
+    "citation_header": "high",
+    "arxiv_id": "high",
+    "text_regex": "low",
+    "pdf_creation_date": "low",
+    "estimated": "none",
+}
+
+YEAR_SOURCE_LABELS: dict[str, str] = {
+    "manual": "entered by user",
+    "citation_header": "publication notice in the first page",
+    "arxiv_id": "arXiv identifier",
+    "text_regex": "most frequent year in the opening text (low confidence)",
+    "pdf_creation_date": "PDF file creation date (low confidence — not a publication date)",
+    "estimated": "not detected",
+}
+
+_RESEARCH_CUES = {
+    "abstract": re.compile(r"(?im)^\s*abstract\b|\babstract[:.—–-]"),
+    "introduction": re.compile(r"(?im)^\s*(?:\d+\.?\s*|i\.\s*)?introduction\b"),
+    "references": re.compile(r"(?im)^\s*(?:references|bibliography|works cited)\s*:?\s*$"),
+    "citations": re.compile(r"\[\d{1,3}(?:[,–-]\s*\d{1,3})*\]|\bet al\.|\(\w+,? (?:19|20)\d{2}\)"),
+    "conclusion": re.compile(r"(?im)^\s*(?:\d+\.?\s*)?(?:conclusions?|discussion)\b"),
+    "methods": re.compile(r"(?im)^\s*(?:\d+\.?\s*)?(?:methods?|methodology|experiments?|results)\b"),
+}
+
+
+def research_signals(full_text: str) -> list[str]:
+    """Structural cues typical of research papers present in the text."""
+    return [name for name, rx in _RESEARCH_CUES.items() if rx.search(full_text or "")]
+
+
+def looks_like_research_paper(signals: list[str]) -> bool:
+    """Heuristic: at least three cues, including references or citations."""
+    return len(signals) >= 3 and bool({"references", "citations"} & set(signals))
+
+
+def content_hash(file_bytes: bytes) -> str:
+    return hashlib.sha256(file_bytes).hexdigest()
+
+
+def _open_pdf(file_bytes: bytes):
+    """Open a PDF from memory; raise ValueError for invalid or encrypted files."""
+    if not file_bytes.lstrip()[:5].startswith(b"%PDF-"):
+        raise ValueError("not a PDF file (missing %PDF header)")
+    try:
+        doc = fitz.open(stream=file_bytes, filetype="pdf")  # type: ignore[attr-defined]
+    except Exception as exc:
+        raise ValueError(f"PDF structure could not be parsed ({type(exc).__name__})") from exc
+    if any(getattr(doc, attr, False) is True for attr in ("needs_pass", "is_encrypted")):
+        doc.close()
+        raise ValueError("PDF is password-protected or encrypted")
+    if doc.page_count == 0:
+        doc.close()
+        raise ValueError("PDF has 0 pages")
+    return doc
 
 
 # ─────────────────────────────────────────────────────────────
@@ -68,39 +154,40 @@ _AUTHOR_LINE_RE = re.compile(
 # ─────────────────────────────────────────────────────────────
 
 
+YearOverride = Union[int, dict]
+
+
 def process_pdf(
     file_bytes: bytes,
     filename: str,
     paper_index: int,
-    year_override: Optional[int] = None,
+    year_override: Optional[YearOverride] = None,
 ) -> dict:
     """
     Extract structured data from a single PDF.
 
-    Parameters
-    ----------
-    file_bytes    : bytes         — raw bytes of the PDF file
-    filename      : str           — original filename (used as title fallback)
-    paper_index   : int           — 0-based index, used to generate paper_id
-    year_override : Optional[int] — if provided, use this year instead of
-                                    auto-detected value (manual user correction)
+    ``year_override`` is either an int (a year the user entered → source
+    'manual') or {"year": int, "source": str} (a year detected at upload time
+    and shown to the user, kept with its original source).
 
-    Returns
-    -------
-    dict following the PaperGraph paper schema.
-    Never raises — on any error, returns a partial dict with empty fields
-    and a 'parse_error' key.
+    Never raises — on any error, returns a partial dict with a 'parse_error' key.
     """
     paper_id = f"paper_{paper_index + 1:03d}"
-    base = {
+    base: dict[str, Any] = {
         "paper_id": paper_id,
         "filename": filename,
         "title": "",
         "abstract": "",
         "year": None,
         "year_source": "estimated",
+        "year_confidence": "none",
         "year_estimated": True,
         "authors": [],
+        "content_sha256": content_hash(file_bytes) if file_bytes else "",
+        "page_count": 0,
+        "pages_processed": 0,
+        "extraction_truncated": None,
+        "research_signals": [],
         "full_text": "",
         "concepts": [],
     }
@@ -109,32 +196,29 @@ def process_pdf(
         base["parse_error"] = "PyMuPDF not installed"
         return base
 
-    # Write bytes to a temp file (fitz.open() needs a path or bytes stream)
-    tmp_path: Optional[str] = None
     doc = None
     try:
-        fd, tmp_path = tempfile.mkstemp(suffix=".pdf")
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(file_bytes)
+        doc = _open_pdf(file_bytes)
+        base["page_count"] = doc.page_count
 
-        doc = fitz.open(tmp_path)  # type: ignore[attr-defined]
-
-        if doc.page_count == 0:
-            base["parse_error"] = "PDF has 0 pages"
-            return base
-
-        # ── Full text extraction ──────────────────────────────
+        # ── Full text extraction (bounded pages and time) ─────
         pages_text: list[str] = []
-        for page_num in range(doc.page_count):
+        started = time.monotonic()
+        limit = min(doc.page_count, MAX_PDF_PAGES)
+        for page_num in range(limit):
+            if time.monotonic() - started > PDF_TIMEOUT_SECONDS:
+                base["extraction_truncated"] = "time limit"
+                break
             try:
-                page = doc[page_num]
-                pages_text.append(page.get_text("text"))  # type: ignore[attr-defined]
+                pages_text.append(doc[page_num].get_text("text"))  # type: ignore[attr-defined]
             except Exception as exc:
                 logger.debug("Page %d extraction error in %s: %s", page_num, filename, exc)
+        base["pages_processed"] = len(pages_text)
+        if base["extraction_truncated"] is None and doc.page_count > MAX_PDF_PAGES:
+            base["extraction_truncated"] = "page limit"
 
         full_text = "\n".join(pages_text).strip()
         base["full_text"] = full_text
-
         if not full_text:
             base["parse_error"] = (
                 "No extractable text — PDF may be a scanned image. "
@@ -142,29 +226,17 @@ def process_pdf(
             )
             return base
 
-        # ── Metadata from fitz.Document.metadata ─────────────
         meta = doc.metadata or {}
-
-        # Title
         base["title"] = _extract_title(meta, full_text, filename)
-
-        # Authors
         base["authors"] = _extract_authors(meta, full_text)
-
-        # Year (with source tracking)
-        if year_override is not None:
-            base["year"] = int(year_override)
-            base["year_source"] = "manual"
-            base["year_estimated"] = False
-        else:
-            year, source = _extract_year_with_source(meta, full_text)
-            base["year"] = year
-            base["year_source"] = source
-            base["year_estimated"] = (source == "estimated" or year is None)
-
-        # Abstract
         base["abstract"] = _extract_abstract(full_text)
+        base["research_signals"] = research_signals(full_text)
 
+        year, source = _resolve_year(year_override, meta, full_text)
+        base["year"] = year
+        base["year_source"] = source
+        base["year_confidence"] = YEAR_SOURCES.get(source, "none")
+        base["year_estimated"] = year is None or base["year_confidence"] != "high"
         return base
 
     except Exception as exc:
@@ -177,33 +249,31 @@ def process_pdf(
                 doc.close()
             except Exception:
                 pass
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+
+
+def _resolve_year(year_override: Optional[YearOverride], meta: dict, full_text: str):
+    if isinstance(year_override, dict) and year_override.get("year") is not None:
+        source = year_override.get("source") or "manual"
+        return int(year_override["year"]), source if source in YEAR_SOURCES else "manual"
+    if isinstance(year_override, int) and not isinstance(year_override, bool):
+        return int(year_override), "manual"
+    return _extract_year_with_source(meta, full_text)
 
 
 def process_pdfs(
     uploaded_files: list,
-    year_overrides: Optional[dict[str, int]] = None,
+    year_overrides: Optional[dict[str, YearOverride]] = None,
 ) -> tuple[list[dict], list[str]]:
     """
     Process a list of uploaded file objects (anything exposing .name and .read()).
 
-    Parameters
-    ----------
-    uploaded_files : list of file-like objects exposing .name and .read()
-    year_overrides : optional {filename → year} mapping for manual year correction
-
-    Returns
-    -------
-    (papers, warnings)
-    papers   : list of paper dicts (may have 'parse_error' key for bad PDFs)
-    warnings : list of human-readable warning strings
+    ``year_overrides`` maps filename → year (user-entered) or
+    {"year", "source"} (detected at upload). Returns (papers, warnings).
+    Byte-identical duplicates are skipped.
     """
     papers: list[dict] = []
     warnings: list[str] = []
+    seen_hashes: dict[str, str] = {}
 
     for idx, uploaded_file in enumerate(uploaded_files):
         filename = getattr(uploaded_file, "name", f"file_{idx}.pdf")
@@ -212,8 +282,13 @@ def process_pdfs(
             if not file_bytes:
                 warnings.append(f"⚠️ '{filename}' appears to be empty and was skipped.")
                 continue
+            digest = content_hash(file_bytes)
+            if digest in seen_hashes:
+                warnings.append(
+                    f"⚠️ '{filename}' has the same content as '{seen_hashes[digest]}' and was skipped."
+                )
+                continue
 
-            # Check for manual year overrides (passed as {filename: year} dict)
             year_ov = year_overrides.get(filename) if year_overrides else None
             paper = process_pdf(file_bytes, filename, len(papers), year_override=year_ov)
 
@@ -222,23 +297,92 @@ def process_pdfs(
                     f"⚠️ '{filename}': {paper['parse_error']}. "
                     "This file will be excluded from analysis."
                 )
-            else:
-                # Warn about estimated years
-                if paper.get("year_estimated") or paper.get("year") is None:
-                    warnings.append(
-                        f"📅 '{filename}': publication year could not be reliably extracted "
-                        f"(source: {paper.get('year_source', 'unknown')}). "
-                        "A fallback year will be assigned. You can correct it in Paper Metadata."
-                    )
-                papers.append(paper)
+                continue
+
+            seen_hashes[digest] = filename
+            if paper.get("year") is None:
+                warnings.append(
+                    f"📅 '{filename}': publication year not detected. An estimated year will be "
+                    "used for temporal ordering; correct it on the upload page for reliable results."
+                )
+            elif paper.get("year_confidence") == "low":
+                warnings.append(
+                    f"📅 '{filename}': year {paper['year']} comes from "
+                    f"{YEAR_SOURCE_LABELS.get(paper['year_source'], paper['year_source'])}. "
+                    "Please verify it."
+                )
+            if paper.get("extraction_truncated"):
+                warnings.append(
+                    f"ℹ️ '{filename}': text extracted from the first {paper['pages_processed']} of "
+                    f"{paper['page_count']} pages ({paper['extraction_truncated']})."
+                )
+            if not looks_like_research_paper(paper.get("research_signals", [])):
+                warnings.append(
+                    f"⚠️ '{filename}' may not be a research paper (found only: "
+                    f"{', '.join(paper.get('research_signals') or ['no typical sections'])}). "
+                    "Its concepts are still included."
+                )
+            papers.append(paper)
 
         except Exception as exc:
             logger.exception("Unexpected error processing '%s'", filename)
-            warnings.append(
-                f"⚠️ '{filename}' could not be read ({exc}). Skipping."
-            )
+            warnings.append(f"⚠️ '{filename}' could not be read ({type(exc).__name__}). Skipping.")
 
     return papers, warnings
+
+
+def inspect_pdf(file_bytes: bytes, filename: str = "", preview_pages: int = 2) -> dict:
+    """
+    Lightweight upload-time inspection: validates structure and reads only the
+    first ``preview_pages`` pages (no full-text extraction).
+
+    Returns {"valid", "error", "page_count", "content_sha256", "detected_year",
+    "year_source", "year_confidence", "preview": {title, authors, abstract},
+    "research_signals"}.
+    """
+    out: dict[str, Any] = {
+        "valid": False, "error": None, "page_count": 0,
+        "content_sha256": content_hash(file_bytes) if file_bytes else "",
+        "detected_year": None, "year_source": "estimated", "year_confidence": "none",
+        "preview": {}, "research_signals": [],
+    }
+    if not FITZ_AVAILABLE:
+        out["error"] = "PyMuPDF not installed"
+        return out
+    doc = None
+    try:
+        doc = _open_pdf(file_bytes)
+        out["page_count"] = doc.page_count
+        text = "\n".join(doc[i].get_text("text") for i in range(min(preview_pages, doc.page_count)))
+        meta = doc.metadata or {}
+        year, source = _extract_year_with_source(meta, text)
+        abstract = _extract_abstract(text) if text.strip() else ""
+        out.update(
+            valid=True,
+            detected_year=year,
+            year_source=source,
+            year_confidence=YEAR_SOURCES.get(source, "none"),
+            research_signals=research_signals(text),
+            preview={
+                "title": _extract_title(meta, text, filename) if text.strip() else "",
+                "authors": _extract_authors(meta, text)[:10],
+                "abstract": abstract[:600] + ("…" if len(abstract) > 600 else ""),
+            },
+        )
+        if not text.strip():
+            out["preview"]["parse_error"] = "No extractable text on the first pages (scanned PDF?)."
+    except ValueError as exc:
+        out["error"] = str(exc)
+    except Exception as exc:
+        logger.debug("Failed to inspect %s: %s", filename, exc)
+        out["error"] = f"PDF could not be read ({type(exc).__name__})"
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+    return out
 
 
 def peek_pdf_year(file_bytes: bytes, filename: str = "") -> tuple[Optional[int], str]:
@@ -248,14 +392,14 @@ def peek_pdf_year(file_bytes: bytes, filename: str = "") -> tuple[Optional[int],
 
     Returns
     -------
-    (year, source) e.g. (2021, 'metadata') or (2023, 'text_regex') or (None, 'estimated')
+    (year, source) e.g. (2021, 'pdf_creation_date') or (2023, 'text_regex') or (None, 'estimated')
     """
     if not FITZ_AVAILABLE or not file_bytes:
         return None, "estimated"
 
     doc = None
     try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        doc = _open_pdf(file_bytes)
         meta = doc.metadata or {}
         first_page_text = ""
         if len(doc) > 0:
@@ -286,7 +430,7 @@ def _extract_title(meta: dict, full_text: str, filename: str) -> str:
     3. Filename without extension
     """
     # 1. Metadata
-    title = (meta.get("title") or "").strip()
+    title = html.unescape(meta.get("title") or "").strip()
     if title and len(title) > 5 and len(title) < 300:
         return title
 
@@ -297,7 +441,7 @@ def _extract_title(meta: dict, full_text: str, filename: str) -> str:
         if 10 < len(line) < 250 and not line[0].isdigit() and not line.startswith(("©", "http")):
             # Skip lines that look like author lines, emails, or URLs
             if "@" not in line and "http" not in line.lower():
-                return line
+                return html.unescape(line)
 
     # 3. Filename fallback
     return Path(filename).stem.replace("_", " ").replace("-", " ").title()
@@ -351,8 +495,9 @@ def _extract_year_with_source(
     (year, source) where source is one of:
         'citation_header' — explicit copyright, conference, or publication header
         'arxiv_id'        — extracted from arXiv identifier (e.g. arXiv:1706.03762 -> 2017)
-        'text_regex'      — extracted from year pattern in the body text
-        'metadata'        — extracted from PDF creation/mod metadata date field
+        'text_regex'      — most frequent year in the opening body text (low confidence)
+        'pdf_creation_date' — PDF creationDate metadata (low confidence: the
+                            date the file was produced, not necessarily published)
         'estimated'       — could not determine; year is None
     """
     snippet = full_text[:3500] if full_text else ""
@@ -382,16 +527,17 @@ def _extract_year_with_source(
         except (ValueError, IndexError):
             pass
 
-    # 3. Metadata dates (format: D:YYYYMMDDHHmmSS)
-    for field in ("creationDate", "modDate"):
-        raw = (meta.get(field) or "").strip()
-        if raw.startswith("D:") and len(raw) >= 6:
-            try:
-                yr = int(raw[2:6])
-                if 1980 <= yr <= 2030:
-                    return yr, "metadata"
-            except ValueError:
-                pass
+    # 3. PDF creation date (format D:YYYYMMDDHHmmSS) — low confidence: it is when the
+    #    file was produced, not necessarily published. modDate is ignored (it
+    #    changes whenever a file is re-saved).
+    raw = (meta.get("creationDate") or "").strip()
+    if raw.startswith("D:") and len(raw) >= 6:
+        try:
+            yr = int(raw[2:6])
+            if 1980 <= yr <= 2030:
+                return yr, "pdf_creation_date"
+        except ValueError:
+            pass
 
     # 4. Frequency of 4-digit years in body text, excluding references.
     body_text = full_text or ""

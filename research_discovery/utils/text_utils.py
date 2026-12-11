@@ -6,8 +6,10 @@ Text normalization helpers used throughout PaperGraph.
 Provides:
 - ACADEMIC_STOPWORDS: generic academic terms to filter out from concept lists
 - SYNONYM_MAP: canonical forms for common abbreviations / variants
-- normalize_concept(): lower + strip + synonym resolution
-- clean_text(): basic whitespace / punctuation cleaning
+- normalize_concept(): function-word stripping, singularisation, synonym
+  resolution and acronym-preserving casing
+- concept_tokens(), singularize(): helpers for near-duplicate detection
+- clean_text(): basic whitespace / punctuation cleaning (currently unused)
 - is_valid_concept(): filter check combining length + stopword + digit-only tests
 """
 
@@ -122,7 +124,6 @@ SYNONYM_MAP: dict[str, str] = {
     "llms": "Large Language Model",
     "large language model": "Large Language Model",
     "large language models": "Large Language Model",
-    "large language models": "Large Language Model",
     "nlp": "Natural Language Processing",
     "natural language processing": "Natural Language Processing",
     "rl": "Reinforcement Learning",
@@ -178,22 +179,153 @@ SYNONYM_MAP: dict[str, str] = {
 }
 
 
+# Words that never start or end a concept phrase ("With Large Language Model").
+LEADING_FUNCTION_WORDS: set[str] = {
+    "a", "an", "the", "with", "without", "for", "of", "in", "on", "by", "to", "and",
+    "or", "from", "via", "using", "our", "their", "its", "this", "that", "these",
+    "those", "we", "why", "what", "how", "when", "where", "which", "who", "whose",
+    "while", "both", "each", "all", "any", "some", "such", "novel", "new",
+    "proposed", "existing", "recent", "current", "given", "as", "at", "into", "onto",
+    "through", "toward", "towards", "between", "among", "across", "about", "if",
+    "then", "also", "more", "most", "many", "several", "various", "unlike", "like",
+    "since", "because", "however", "although", "here", "there", "thus", "hence",
+}
+TRAILING_FUNCTION_WORDS: set[str] = {
+    "of", "for", "in", "on", "and", "or", "the", "a", "an", "with", "to", "by",
+    "via", "using", "from", "as", "at",
+}
+# Lower-case words that are acronyms and must be displayed upper-case.
+KNOWN_ACRONYMS: set[str] = {
+    "ai", "ml", "dl", "nlp", "llm", "gnn", "gcn", "gat", "gae", "cnn", "rnn", "dnn",
+    "lstm", "rag", "bert", "gpt", "api", "gpu", "cpu", "tpu", "rl", "cv", "xai", "ner",
+    "qa", "ehr", "uav", "fpga", "iot", "se", "tgn", "llms", "kg", "mlp", "svm", "pca",
+    "sql", "http", "json", "ui", "ux", "oop",
+    # 4–5 letter acronyms that look like words (kept upper-case)
+    "lime", "shap", "yolo", "adam", "bleu", "glue", "rouge", "llama", "nerf", "gans",
+    "vae", "gan", "mae", "rmse", "auc", "roc", "ocr", "asr", "tts", "bpe", "mlops",
+}
+_VOWELS = set("aeiou")
+
+
+def is_wordlike_caps(token: str) -> bool:
+    """
+    True for an all-caps token that is really an ordinary word set in capitals
+    (section headings such as "REASONING", "AGENT", "SECURITY"), not an acronym.
+    Heuristic: alphabetic, ≥4 letters, ≥2 vowels, and not a known acronym.
+    """
+    if not (token.isalpha() and token.isupper() and len(token) >= 4):
+        return False
+    low = token.lower()
+    if low in KNOWN_ACRONYMS or (low.endswith("s") and low[:-1] in KNOWN_ACRONYMS):
+        return False
+    return sum(ch in _VOWELS for ch in low) >= 2
+
+
+def _decap(token: str) -> str:
+    return "-".join(p.lower() if is_wordlike_caps(p) else p for p in token.split("-"))
+# Words ending in "s" that are already singular.
+_INVARIANT_S_WORDS: set[str] = {
+    "analysis", "basis", "axis", "thesis", "hypothesis", "diagnosis", "synthesis",
+    "prognosis", "physics", "mathematics", "statistics", "genomics", "proteomics",
+    "robotics", "economics", "linguistics", "ethics", "dynamics", "kinematics",
+    "semantics", "pragmatics", "informatics", "bioinformatics", "analytics",
+    "electronics", "optics", "graphics", "news", "series", "species", "bias", "gas",
+    "lens", "corpus", "status", "campus", "virus", "bus", "consensus", "nexus",
+    "radius", "focus", "census", "stimulus", "apparatus", "chaos", "cosmos", "atlas",
+    "canvas", "alias", "various", "previous", "numerous", "this", "its", "his", "is",
+    "was", "has", "does", "less", "across", "plus", "thus", "perhaps", "always",
+    "metabolomics", "epigenetics", "genetics", "logistics", "mechanics", "acoustics",
+    "photonics", "aerodynamics", "thermodynamics", "ergonomics", "diabetes", "measles",
+    "lens", "process", "access", "success", "loss", "class", "business", "address",
+    "progress", "stress", "express", "wireless", "robustness", "fairness",
+    "awareness", "effectiveness", "correctness", "completeness", "darkness",
+}
+
+_TOKEN_SPLIT_RE = re.compile(r"[\s\-/]+")
+
+
+def singularize(word: str) -> str:
+    """Rule-based singular form of one lower-case English word."""
+    w = word.lower()
+    if len(w) <= 3 or w in _INVARIANT_S_WORDS or not w.endswith("s"):
+        return w
+    if w.endswith(("ness", "ss", "us", "is", "ics")):
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith(("sses", "xes", "ches", "shes", "zes")):
+        return w[:-2]
+    return w[:-1]
+
+
+def concept_tokens(concept: str) -> list[str]:
+    """Lower-case, singularised tokens (split on spaces, hyphens and slashes)."""
+    return [singularize(t) for t in _TOKEN_SPLIT_RE.split(concept.strip().lower()) if t]
+
+
+def _format_part(part: str) -> str:
+    if not part:
+        return part
+    core = part[:-1] if len(part) > 2 and part.endswith("s") and part[:-1].isupper() else part
+    if core.isupper() and len(core) >= 2:
+        return core  # acronym (and plural acronym such as "LLMs" → "LLM")
+    if any(ch.isupper() for ch in part[1:]):
+        return part  # mixed case such as "GraphRAG", "PyTorch"
+    lower = part.lower()
+    if lower in KNOWN_ACRONYMS:
+        return lower.upper()
+    return lower[:1].upper() + lower[1:]
+
+
+def _singularize_head(token: str) -> str:
+    """Singularise the last hyphen part of a display token, preserving case."""
+    parts = token.split("-")
+    head = parts[-1]
+    if len(head) > 2 and head.endswith("s") and head[:-1].isupper():
+        parts[-1] = head[:-1]
+    elif head.islower() or head[:1].isupper() and head[1:].islower():
+        singular = singularize(head)
+        parts[-1] = head[: len(singular)] if singular == head.lower()[: len(singular)] else singular
+    return "-".join(parts)
+
+
 def normalize_concept(concept: str) -> str:
     """
     Return the canonical display form of a concept string.
 
-    Steps:
-    1. Lowercase + strip whitespace
-    2. Collapse internal whitespace
-    3. Look up in SYNONYM_MAP
-    4. If not found, title-case the stripped form
+    1. Collapse whitespace and strip surrounding punctuation.
+    2. Remove leading/trailing function words ("With Large Language Model" →
+       "Large Language Model").
+    3. Singularise the head noun ("End-Users" → "End-User", "LLMs" → "LLM").
+    4. Resolve synonyms/abbreviations via SYNONYM_MAP.
+    5. Title-case words while preserving acronyms and mixed-case terms
+       ("AI-Driven", "SE-TGN", "GraphRAG"); words set in capitals
+       ("REASONING") are treated as ordinary words.
+    6. Reject fragments of hyphenated phrases ("To-End") by returning "".
     """
-    raw = concept.strip().lower()
-    raw = re.sub(r"\s+", " ", raw)
-    if raw in SYNONYM_MAP:
-        return SYNONYM_MAP[raw]
-    # Title-case as a reasonable default for display
-    return concept.strip().title()
+    text = re.sub(r"\s+", " ", str(concept)).strip(" \t\n.,;:()[]{}'\"")
+    tokens = [_decap(t) for t in text.split(" ")]
+    while tokens and tokens[0].lower() in LEADING_FUNCTION_WORDS:
+        tokens.pop(0)
+    while tokens and tokens[-1].lower() in TRAILING_FUNCTION_WORDS:
+        tokens.pop()
+    if not tokens:
+        return ""
+    # Fragments cut out of hyphenated phrases ("To-End" from "End-to-End").
+    if tokens[0].split("-")[0].lower() in LEADING_FUNCTION_WORDS \
+            or tokens[-1].split("-")[-1].lower() in TRAILING_FUNCTION_WORDS:
+        return ""
+
+    raw_key = " ".join(tokens).lower()
+    if raw_key in SYNONYM_MAP:
+        return SYNONYM_MAP[raw_key]
+
+    tokens[-1] = _singularize_head(tokens[-1])
+    key = " ".join(tokens).lower()
+    if key in SYNONYM_MAP:
+        return SYNONYM_MAP[key]
+
+    return " ".join("-".join(_format_part(p) for p in tok.split("-")) for tok in tokens)
 
 
 def clean_text(text: str) -> str:

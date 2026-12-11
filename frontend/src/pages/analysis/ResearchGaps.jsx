@@ -5,14 +5,15 @@ import { Async, Badge, Button, Card, CardBody, Collapsible, EmptyState, ScoreBar
 import { useAnalysisSection } from '../../hooks/useAnalysisSection'
 import { fmt } from '../../utils/format'
 
-// Weights shown for reading only — scores come from services/research_gap_detector.py.
+// Labels only — the weights come from the backend (services/research_gap_detector.py).
 const COMPONENTS = [
-  ['Semantic compatibility', 'semantic_score', '30%'],
-  ['Temporal emergence', 'temporal_score', '25%'],
-  ['Structural opportunity', 'structural_score', '20%'],
-  ['Cross-domain potential', 'cross_domain_score', '15%'],
-  ['Novelty potential', 'novelty_score', '10%'],
+  ['Semantic compatibility', 'semantic_score', 'semantic'],
+  ['Temporal emergence', 'temporal_score', 'temporal'],
+  ['Structural opportunity', 'structural_score', 'structural'],
+  ['Cross-domain potential', 'cross_domain_score', 'cross_domain'],
+  ['Novelty potential', 'novelty_score', 'novelty'],
 ]
+const pct = (w) => (w == null ? '' : ` (${Math.round(w * 100)}%)`)
 
 export default function ResearchGaps() {
   const { analysisId } = useOutletContext()
@@ -35,7 +36,8 @@ function GapsBody({ data }) {
   return (
     <div className="space-y-6">
       <p className="text-sm text-gray-600 dark:text-gray-300">
-        Concept pairs with strong semantic compatibility and high individual importance, yet minimal direct co-occurrence in the current corpus.
+        Concept pairs that are semantically related and individually prominent, yet rarely or never co-occur <em>in the uploaded papers</em>. These are
+        corpus-level gaps: the pair may be well studied in the wider literature.
       </p>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <StatTile label="Total gaps detected" value={data.total} />
@@ -47,10 +49,15 @@ function GapsBody({ data }) {
           <Sigma className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" aria-hidden />
           <div className="text-xs text-gray-600 dark:text-gray-400">
             <div className="font-mono text-gray-800 dark:text-gray-200">
-              Research Gap Score = 0.30 × Semantic Compatibility + 0.25 × Temporal Emergence + 0.20 × Structural Opportunity + 0.15 × Cross-Domain
-              Potential + 0.10 × Novelty Potential
+              Research gap score = weighted mean of the available components
+              {data.weights
+                ? `: ${COMPONENTS.map(([label, , k]) => `${Number(data.weights[k] ?? 0).toFixed(2)} × ${label}`).join(' + ')}`
+                : ''}
             </div>
-            <p className="mt-1">Scores are computed on the backend; gaps are candidates within the uploaded corpus, not scientifically validated gaps.</p>
+            <p className="mt-1">
+              Components that cannot be computed (for example temporal emergence when all papers share one year) are left out and the remaining
+              weights are renormalised. This is a heuristic score, not a probability and not a scientifically validated gap.
+            </p>
           </div>
         </CardBody>
       </Card>
@@ -87,9 +94,15 @@ function GapsBody({ data }) {
                 </div>
                 {g.explanation && <p className="text-sm text-gray-700 dark:text-gray-300">{g.explanation}</p>}
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                  {COMPONENTS.map(([label, key, w]) => (
-                    <ScoreBar key={key} label={`${label} (${w})`} value={g[key]} />
-                  ))}
+                  {COMPONENTS.map(([label, key, w]) =>
+                    g[key] == null ? (
+                      <div key={key} className="text-xs text-gray-500 dark:text-gray-400">
+                        {label}: <em>not computed</em>
+                      </div>
+                    ) : (
+                      <ScoreBar key={key} label={`${label}${pct(data.weights?.[w])}`} value={g[key]} />
+                    ),
+                  )}
                 </div>
                 {g.supporting_papers?.length > 0 && (
                   <div>
